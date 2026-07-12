@@ -57,38 +57,317 @@ function Remove-RegValue {
     } catch { Write-Host "ERROR removing $Path\$Name : $($_.Exception.Message)"; return $false }
 }
 
+function Get-WingetPath {
+    # The diagnostic confirmed winget lives at:
+    # C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\winget.exe
+    # where.exe finds it but Test-Path on its output can fail due to trailing
+    # whitespace/newlines. We now sanitise every candidate aggressively.
+
+    function Test-WingetExe { param($p) return ($p -and (Test-Path ($p.Trim()) -PathType Leaf)) }
+
+    # 1. WMI user - most direct, confirmed working on this machine
+    $wmiUser = (Get-WmiObject Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+    if ($wmiUser) {
+        $uname = ($wmiUser -split "\\")[-1]
+        $c = "C:\Users\$uname\AppData\Local\Microsoft\WindowsApps\winget.exe"
+        if (Test-WingetExe $c) { return $c }
+    }
+
+    # 2. All user profiles
+    Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin @("Public","Default","Default User","All Users") } |
+        ForEach-Object {
+            $c = "$($_.FullName)\AppData\Local\Microsoft\WindowsApps\winget.exe"
+            if (Test-WingetExe $c) { return $c }
+        }
+
+    # 3. AppX package install location
+    try {
+        $pkg = Get-AppxPackage -Name "Microsoft.DesktopAppInstaller" -ErrorAction SilentlyContinue |
+               Sort-Object Version | Select-Object -Last 1
+        if ($pkg -and $pkg.InstallLocation) {
+            $c = Join-Path $pkg.InstallLocation "winget.exe"
+            if (Test-WingetExe $c) { return $c }
+        }
+    } catch {}
+
+    # 4. where.exe (last resort - output can have CRLF issues)
+    $w = & where.exe winget 2>$null
+    if ($w) {
+        foreach ($line in ($w -split "`r?`n")) {
+            $line = $line.Trim()
+            if ($line -and (Test-WingetExe $line)) { return $line }
+        }
+    }
+
+    return $null
+}
+
+function Install-Winget {
+    param([System.Windows.Forms.RichTextBox]$OutputBox)
+
+    function Emit {
+        param([string]$Line, [System.Drawing.Color]$Color)
+        if ($OutputBox) {
+            $OutputBox.SelectionColor = $Color
+            $OutputBox.AppendText($Line + "`r`n")
+            $OutputBox.SelectionStart = $OutputBox.TextLength
+            $OutputBox.ScrollToCaret()
+            # No DoEvents inside event callbacks - call only from main thread here
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        Write-Host $Line
+    }
+
+    Emit "winget not found. Downloading App Installer from GitHub..." ([System.Drawing.Color]::Gold)
+
+    $tempDir = "$env:TEMP\winget_bootstrap"
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+        Emit "Fetching latest release info from GitHub..." ([System.Drawing.Color]::Gray)
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/microsoft/winget-cli/releases/latest" `
+            -ErrorAction Stop
+
+        $bundle = $release.assets |
+                  Where-Object { $_.name -match "\.msixbundle$" } |
+                  Select-Object -First 1
+        if (-not $bundle) {
+            Emit "ERROR: No msixbundle found in latest release." ([System.Drawing.Color]::Salmon)
+            return $false
+        }
+
+        # Simple synchronous download - avoids recursive DoEvents stack overflow
+        function Download-File {
+            param([string]$Url, [string]$Dest, [string]$Label)
+            Emit "Downloading $Label (this may take a moment)..." ([System.Drawing.Color]::Gray)
+            [System.Windows.Forms.Application]::DoEvents()
+            $wc = New-Object System.Net.WebClient
+            try {
+                $wc.DownloadFile($Url, $Dest)
+                Emit "  $Label`: done." ([System.Drawing.Color]::Gray)
+            } finally {
+                $wc.Dispose()
+            }
+        }
+
+        $bundlePath = "$tempDir\$($bundle.name)"
+        Download-File $bundle.browser_download_url $bundlePath $bundle.name
+
+        $deps = @(
+            @{ url="https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx";                                                                  name="VCLibs.x64" },
+            @{ url="https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.x64.appx"; name="Microsoft.UI.Xaml.2.8" }
+        )
+        $depPaths = @()
+        foreach ($dep in $deps) {
+            $dest = "$tempDir\$($dep.name).appx"
+            try {
+                Download-File $dep.url $dest $dep.name
+                $depPaths += $dest
+            } catch {
+                Emit "WARNING: Could not download $($dep.name) - continuing." ([System.Drawing.Color]::Gold)
+            }
+        }
+
+        Emit "Installing dependencies..." ([System.Drawing.Color]::Gold)
+        [System.Windows.Forms.Application]::DoEvents()
+        foreach ($dep in $depPaths) {
+            if (Test-Path $dep) {
+                Emit "  Installing: $(Split-Path $dep -Leaf)" ([System.Drawing.Color]::Gray)
+                [System.Windows.Forms.Application]::DoEvents()
+                Add-AppxPackage -Path $dep -ErrorAction SilentlyContinue
+            }
+        }
+
+        Emit "Installing App Installer bundle..." ([System.Drawing.Color]::Gold)
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            Add-AppxPackage -Path $bundlePath -ForceApplicationShutdown -ErrorAction Stop
+            Emit "App Installer installed successfully." ([System.Drawing.Color]::FromArgb(80,200,130))
+        } catch {
+            Emit "Standard install failed ($($_.Exception.Message)), trying provisioned..." ([System.Drawing.Color]::Gold)
+            [System.Windows.Forms.Application]::DoEvents()
+            try {
+                $pp = @{ Online=$true; PackagePath=$bundlePath; ErrorAction="Stop" }
+                if ($depPaths) { $pp["DependencyPackagePath"] = $depPaths }
+                Add-AppxProvisionedPackage @pp | Out-Null
+                Emit "Provisioned install succeeded." ([System.Drawing.Color]::FromArgb(80,200,130))
+            } catch {
+                Emit "ERROR: $($_.Exception.Message)" ([System.Drawing.Color]::Salmon)
+                Emit "Please install 'App Installer' from the Microsoft Store and retry." ([System.Drawing.Color]::Salmon)
+                return $false
+            }
+        }
+
+        # Refresh PATH so winget is visible in this session without a reboot
+        $env:PATH = [System.Environment]::GetEnvironmentVariable("PATH","Machine") + ";" +
+                    [System.Environment]::GetEnvironmentVariable("PATH","User")
+        return $true
+
+    } catch {
+        Emit "ERROR: $($_.Exception.Message)" ([System.Drawing.Color]::Salmon)
+        return $false
+    } finally {
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+
+function Ensure-Winget {
+    param([System.Windows.Forms.RichTextBox]$OutputBox)
+    $wg = Get-WingetPath
+    if ($wg) { return $wg }
+    $ok = Install-Winget -OutputBox $OutputBox
+    if (-not $ok) { return $null }
+    Start-Sleep -Seconds 3
+    $wg = Get-WingetPath
+    if ($wg) { return $wg }
+    if ($OutputBox) {
+        $OutputBox.SelectionColor = [System.Drawing.Color]::Salmon
+        $OutputBox.AppendText("ERROR: winget still not found after install. A reboot may be required.`r`n")
+    }
+    return $null
+}
+
 function Test-WingetPackage {
     param([string]$PackageId)
     try {
-        $result = winget list --id $PackageId --exact --accept-source-agreements 2>&1
-        return ($result -match [regex]::Escape($PackageId))
+        $wg = Get-WingetPath
+        if (-not $wg) { return $false }
+        # Use Start-Process to avoid elevated-context output capture issues
+        $outFile = "$env:TEMP\winget_scan_$([System.IO.Path]::GetRandomFileName()).txt"
+        $proc = Start-Process -FilePath $wg `
+            -ArgumentList "list --id `"$PackageId`" --exact --accept-source-agreements" `
+            -Wait -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile `
+            -RedirectStandardError  "$outFile.err" `
+            -ErrorAction Stop
+        $exitCode = $proc.ExitCode
+        $output   = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { "" }
+        Remove-Item $outFile      -Force -ErrorAction SilentlyContinue
+        Remove-Item "$outFile.err" -Force -ErrorAction SilentlyContinue
+        if ($exitCode -ne 0) { return $false }
+        # A real match has the package ID on a data row (not header/separator)
+        $matched = ($output -split "`r?`n") | Where-Object {
+            $_ -match [regex]::Escape($PackageId) -and
+            $_ -notmatch "^[-\s]+$" -and
+            $_ -notmatch "^\s*Name\s"
+        }
+        return ($matched.Count -gt 0)
     } catch { return $false }
 }
 
-function Install-WingetPackage {
-    param([string]$PackageId, [string]$DisplayName)
-    Write-Host "Installing $DisplayName..."
-    $result = winget install --id $PackageId --exact --silent --accept-package-agreements --accept-source-agreements 2>&1
-    $result | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq -1978335189) {
-        Write-Host "$DisplayName installed successfully."
-        return "success"
+function Invoke-WingetAction {
+    param(
+        [string]$Action,
+        [string]$PackageId,
+        [string]$DisplayName,
+        [string[]]$ExtraArgs = @(),
+        [System.Windows.Forms.RichTextBox]$OutputBox,
+        [System.Windows.Forms.Label]$StatusLabel
+    )
+
+    $wg = Ensure-Winget -OutputBox $OutputBox
+    if (-not $wg) { return "error" }
+
+    function Emit {
+        param([string]$Line, [System.Drawing.Color]$Color)
+        if ($OutputBox) {
+            $OutputBox.SelectionColor = $Color
+            $OutputBox.AppendText($Line + "`r`n")
+            $OutputBox.ScrollToCaret()
+            [System.Windows.Forms.Application]::DoEvents()
+        }
     }
-    Write-Host "ERROR: winget exited with code $LASTEXITCODE"
+
+    function Run-Winget {
+        param([string[]]$Args)
+        $outFile = "$env:TEMP\winget_out_$([System.IO.Path]::GetRandomFileName()).txt"
+        $errFile = "$outFile.err"
+
+        Emit "Running: winget $($Args -join ' ')" ([System.Drawing.Color]::FromArgb(130,140,170))
+
+        $proc = Start-Process -FilePath $wg `
+            -ArgumentList ($Args -join " ") `
+            -Wait -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile `
+            -RedirectStandardError  $errFile `
+            -ErrorAction Stop
+
+        if (Test-Path $outFile) {
+            foreach ($line in (Get-Content $outFile)) {
+                if ($line.Trim()) { Emit $line ([System.Drawing.Color]::FromArgb(220,225,240)) }
+            }
+        }
+        if (Test-Path $errFile) {
+            foreach ($line in (Get-Content $errFile)) {
+                if ($line.Trim()) { Emit $line ([System.Drawing.Color]::Salmon) }
+            }
+        }
+        Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $errFile -Force -ErrorAction SilentlyContinue
+
+        return $proc.ExitCode
+    }
+
+    $argList  = @($Action, "--id", $PackageId, "--exact") + $ExtraArgs + @("--accept-source-agreements")
+    $exitCode = Run-Winget $argList
+
+    # Success: 0 = done, -1978335189 = already installed
+    if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+
+    # Retriable: stale/missing source cache or hash mismatch
+    $retriableCodes = @(-1978335212, -1978334974, -1978335140)
+    if ($exitCode -in $retriableCodes) {
+        $reason = switch ($exitCode) {
+            -1978335212 { "sources not initialised" }
+            -1978334974 { "installer hash mismatch (stale cache)" }
+            -1978335140 { "source update required" }
+            default     { "retriable error $exitCode" }
+        }
+        Emit "winget $reason -- resetting sources and retrying..." ([System.Drawing.Color]::Gold)
+        Run-Winget @("source","reset","--force") | Out-Null
+        Run-Winget @("source","update")          | Out-Null
+
+        $retryArgs = $argList
+        if ($exitCode -eq -1978334974) { $retryArgs += "--ignore-security-hash" }
+
+        Emit "Retrying: winget $($retryArgs -join ' ')" ([System.Drawing.Color]::Gold)
+        $exitCode = Run-Winget $retryArgs
+        if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+    }
+
+    Emit "ERROR: winget exited with code $exitCode" ([System.Drawing.Color]::Salmon)
+    Emit "  Tip: try  winget $($argList -join ' ')  in a non-elevated PowerShell window." ([System.Drawing.Color]::Salmon)
     return "error"
 }
 
+
+function Install-WingetPackage {
+    param(
+        [string]$PackageId,
+        [string]$DisplayName,
+        [System.Windows.Forms.RichTextBox]$OutputBox,
+        [System.Windows.Forms.Label]$StatusLabel
+    )
+    Write-Host "Installing $DisplayName..."
+    return Invoke-WingetAction "install" $PackageId $DisplayName @("--silent","--accept-package-agreements") -OutputBox $OutputBox -StatusLabel $StatusLabel
+}
+
 function Uninstall-WingetPackage {
-    param([string]$PackageId, [string]$DisplayName)
+    param(
+        [string]$PackageId,
+        [string]$DisplayName,
+        [System.Windows.Forms.RichTextBox]$OutputBox,
+        [System.Windows.Forms.Label]$StatusLabel
+    )
     Write-Host "Uninstalling $DisplayName..."
-    $result = winget uninstall --id $PackageId --exact --silent --accept-source-agreements 2>&1
-    $result | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$DisplayName uninstalled."
-        return "success"
-    }
-    Write-Host "ERROR: winget exited with code $LASTEXITCODE"
-    return "error"
+    return Invoke-WingetAction "uninstall" $PackageId $DisplayName @("--silent") -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
 # =============================================================================
@@ -99,48 +378,48 @@ function Uninstall-WingetPackage {
 function Scan_install_chrome {
     if (Test-WingetPackage "Google.Chrome") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_chrome  { return Install-WingetPackage "Google.Chrome" "Google Chrome" }
-function Revert_install_chrome { return Uninstall-WingetPackage "Google.Chrome" "Google Chrome" }
+function Apply_install_chrome  { return Install-WingetPackage "Google.Chrome" "Google Chrome" -OutputBox $txtOutput }
+function Revert_install_chrome { return Uninstall-WingetPackage "Google.Chrome" "Google Chrome" -OutputBox $txtOutput }
 
 # ── Install Adobe Acrobat Reader ──────────────────────────────────────────────
 function Scan_install_acrobat {
     if (Test-WingetPackage "Adobe.Acrobat.Reader.64-bit") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_acrobat  { return Install-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" }
-function Revert_install_acrobat { return Uninstall-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" }
+function Apply_install_acrobat  { return Install-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" -OutputBox $txtOutput }
+function Revert_install_acrobat { return Uninstall-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" -OutputBox $txtOutput }
 
 # ── Install VLC ───────────────────────────────────────────────────────────────
 function Scan_install_vlc {
     if (Test-WingetPackage "VideoLAN.VLC") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_vlc  { return Install-WingetPackage "VideoLAN.VLC" "VLC Media Player" }
-function Revert_install_vlc { return Uninstall-WingetPackage "VideoLAN.VLC" "VLC Media Player" }
+function Apply_install_vlc  { return Install-WingetPackage "VideoLAN.VLC" "VLC Media Player" -OutputBox $txtOutput }
+function Revert_install_vlc { return Uninstall-WingetPackage "VideoLAN.VLC" "VLC Media Player" -OutputBox $txtOutput }
 
 # ── Install 7-Zip ─────────────────────────────────────────────────────────────
 function Scan_install_7zip {
     if (Test-WingetPackage "7zip.7zip") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_7zip  { return Install-WingetPackage "7zip.7zip" "7-Zip" }
-function Revert_install_7zip { return Uninstall-WingetPackage "7zip.7zip" "7-Zip" }
+function Apply_install_7zip  { return Install-WingetPackage "7zip.7zip" "7-Zip" -OutputBox $txtOutput }
+function Revert_install_7zip { return Uninstall-WingetPackage "7zip.7zip" "7-Zip" -OutputBox $txtOutput }
 
 # ── Install Zoom ──────────────────────────────────────────────────────────────
 function Scan_install_zoom {
     if (Test-WingetPackage "Zoom.Zoom") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" }
-function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" }
+function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
+function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 
 # ── Install Legacy Notepad ────────────────────────────────────────────────────
 function Scan_install_notepad {
     if (Test-WingetPackage "Microsoft.Notepad") { return "applied" } else { return "not-applied" }
 }
-function Apply_install_notepad  { return Install-WingetPackage "Microsoft.Notepad" "Legacy Notepad" }
-function Revert_install_notepad { return Uninstall-WingetPackage "Microsoft.Notepad" "Legacy Notepad" }
+function Apply_install_notepad  { return Install-WingetPackage "Microsoft.Notepad" "Legacy Notepad" -OutputBox $txtOutput }
+function Revert_install_notepad { return Uninstall-WingetPackage "Microsoft.Notepad" "Legacy Notepad" -OutputBox $txtOutput }
 
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
-function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" }
-function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" }
+function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
+function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 
 # ── Search Box: shrink to icon ────────────────────────────────────────────────
 # 0=Hidden 1=Icon 2=Box  -- desired: 1 (icon)
@@ -152,13 +431,13 @@ function Apply_search_box_icon {
     $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 1
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCortanaButton" 0
     Write-Host "Search box set to icon; Cortana button hidden."
-    return if ($ok -and $ok2) { "success" } else { "error" }
+    if ($ok -and $ok2) { return "success" } else { return "error" }
 }
 function Revert_search_box_icon {
     $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 2
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCortanaButton" 1
     Write-Host "Search box restored to full box; Cortana button shown."
-    return if ($ok -and $ok2) { "success" } else { "error" }
+    if ($ok -and $ok2) { return "success" } else { return "error" }
 }
 
 # ── Taskbar: Never Combine Buttons ───────────────────────────────────────────
@@ -172,13 +451,13 @@ function Apply_taskbar_never_combine {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarGlomLevel" 2
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "MMTaskbarGlomLevel" 2
     Write-Host "Taskbar buttons set to Never Combine."
-    return if ($ok1 -and $ok2) { "success" } else { "error" }
+    if ($ok1 -and $ok2) { return "success" } else { return "error" }
 }
 function Revert_taskbar_never_combine {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarGlomLevel" 0
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "MMTaskbarGlomLevel" 0
     Write-Host "Taskbar buttons restored to Always Combine."
-    return if ($ok1 -and $ok2) { "success" } else { "error" }
+    if ($ok1 -and $ok2) { return "success" } else { return "error" }
 }
 
 # ── Notification Area: Always Show All Icons ──────────────────────────────────
@@ -190,12 +469,12 @@ function Scan_notif_show_all_icons {
 function Apply_notif_show_all_icons {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer" "EnableAutoTray" 0
     Write-Host "Notification area set to show all icons."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_notif_show_all_icons {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer" "EnableAutoTray" 1
     Write-Host "Notification area restored to auto-hide icons."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Explorer: Show Full Path in Title Bar ─────────────────────────────────────
@@ -207,12 +486,12 @@ function Scan_explorer_full_path {
 function Apply_explorer_full_path {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState" "FullPath" 1
     Write-Host "Full path shown in Explorer title bar."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_explorer_full_path {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState" "FullPath" 0
     Write-Host "Full path hidden from Explorer title bar."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Explorer: Show File Extensions ───────────────────────────────────────────
@@ -225,13 +504,13 @@ function Apply_show_file_extensions {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 0
     Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
     Write-Host "File extensions enabled. Explorer restarted."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_show_file_extensions {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 1
     Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
     Write-Host "File extensions hidden. Explorer restarted."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Explorer: Expand Ribbon ───────────────────────────────────────────────────
@@ -243,12 +522,12 @@ function Scan_explorer_ribbon {
 function Apply_explorer_ribbon {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Ribbon" "MinimizedStateTabletModeOff" 0
     Write-Host "Explorer ribbon expanded."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_explorer_ribbon {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Ribbon" "MinimizedStateTabletModeOff" 1
     Write-Host "Explorer ribbon minimized."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Explorer: Expand Copy Dialog ──────────────────────────────────────────────
@@ -260,12 +539,12 @@ function Scan_explorer_copy_dialog {
 function Apply_explorer_copy_dialog {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\OperationStatusManager" "EnthusiastMode" 1
     Write-Host "Copy dialog set to expanded view."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_explorer_copy_dialog {
     $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\OperationStatusManager" "EnthusiastMode" 0
     Write-Host "Copy dialog restored to compact view."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Windows Tips ──────────────────────────────────────────────────────
@@ -277,12 +556,12 @@ function Scan_disable_win_tips {
 function Apply_disable_win_tips {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338389Enabled" 0
     Write-Host "Windows tips and suggestions disabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_win_tips {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338389Enabled" 1
     Write-Host "Windows tips and suggestions re-enabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable App Suggestions on Start ─────────────────────────────────────────
@@ -294,12 +573,12 @@ function Scan_disable_start_suggestions {
 function Apply_disable_start_suggestions {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SystemPaneSuggestionsEnabled" 0
     Write-Host "Start menu app suggestions disabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_start_suggestions {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SystemPaneSuggestionsEnabled" 1
     Write-Host "Start menu app suggestions re-enabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Hide People Button from Taskbar ──────────────────────────────────────────
@@ -311,12 +590,12 @@ function Scan_hide_people_button {
 function Apply_hide_people_button {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "People" 0
     Write-Host "People button hidden from taskbar."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_hide_people_button {
     $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "People" 1
     Write-Host "People button restored to taskbar."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Windows Update: Semi-Annual Channel ──────────────────────────────────────
@@ -328,12 +607,12 @@ function Scan_update_semi_annual {
 function Apply_update_semi_annual {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" "BranchReadinessLevel" 16
     Write-Host "Windows Update set to Semi-Annual Channel (Targeted)."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_update_semi_annual {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" "BranchReadinessLevel"
     Write-Host "Windows Update channel restored to default."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Telemetry (AllowTelemetry + DiagTrack service) ───────────────────
@@ -347,14 +626,14 @@ function Apply_disable_telemetry {
     Stop-Service -Name "DiagTrack" -Force -ErrorAction SilentlyContinue
     Set-Service  -Name "DiagTrack" -StartupType Disabled -ErrorAction SilentlyContinue
     Write-Host "Telemetry policy set to 0; DiagTrack service disabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_telemetry {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 3
     Set-Service  -Name "DiagTrack" -StartupType Automatic -ErrorAction SilentlyContinue
     Start-Service -Name "DiagTrack" -ErrorAction SilentlyContinue
     Write-Host "Telemetry restored to Full; DiagTrack service re-enabled."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Set Time Zone to Eastern Standard Time ────────────────────────────────────
@@ -413,12 +692,12 @@ function Scan_disable_chrome_reporter {
 function Apply_disable_chrome_reporter {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\software_reporter_tool.exe" "Debugger" "systray.exe" "String"
     Write-Host "Chrome Software Reporter Tool blocked."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_chrome_reporter {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\software_reporter_tool.exe" "Debugger"
     Write-Host "Chrome Software Reporter Tool unblocked."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Force Install uBlock Origin (all browsers) ────────────────────────────────
@@ -473,12 +752,12 @@ function Scan_disable_chrome_background {
 function Apply_disable_chrome_background {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome" "BackgroundModeEnabled" 0
     Write-Host "Chrome background mode disabled via policy."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_chrome_background {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome" "BackgroundModeEnabled"
     Write-Host "Chrome background mode policy removed (default restored)."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Edge Background Running ──────────────────────────────────────────
@@ -489,12 +768,12 @@ function Scan_disable_edge_background {
 function Apply_disable_edge_background {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "BackgroundModeEnabled" 0
     Write-Host "Edge background mode disabled via policy."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_edge_background {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "BackgroundModeEnabled"
     Write-Host "Edge background mode policy removed (default restored)."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Chrome Notifications ──────────────────────────────────────────────
@@ -506,12 +785,12 @@ function Scan_disable_chrome_notifications {
 function Apply_disable_chrome_notifications {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome" "DefaultNotificationsSetting" 2
     Write-Host "Chrome notifications blocked via policy."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_chrome_notifications {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome" "DefaultNotificationsSetting"
     Write-Host "Chrome notifications policy removed (default restored)."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Edge Notifications ────────────────────────────────────────────────
@@ -522,12 +801,12 @@ function Scan_disable_edge_notifications {
 function Apply_disable_edge_notifications {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "DefaultNotificationsSetting" 2
     Write-Host "Edge notifications blocked via policy."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_edge_notifications {
     $ok = Remove-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "DefaultNotificationsSetting"
     Write-Host "Edge notifications policy removed (default restored)."
-    return if ($ok) { "success" } else { "error" }
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # =============================================================================
