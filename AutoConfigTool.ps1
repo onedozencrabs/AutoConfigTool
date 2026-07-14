@@ -1,4 +1,4 @@
-﻿# TaskRunner.ps1
+# AutoConfigTool.ps1
 # Self-contained GUI Task Launcher with live system-state scanning.
 #
 # HOW TO ADD A TASK:
@@ -242,7 +242,7 @@ function Test-WingetPackage {
         # Use Start-Process to avoid elevated-context output capture issues
         $outFile = "$env:TEMP\winget_scan_$([System.IO.Path]::GetRandomFileName()).txt"
         $proc = Start-Process -FilePath $wg `
-            -ArgumentList "list --id `"$PackageId`" --exact --accept-source-agreements" `
+            -ArgumentList @("list", "--id", $PackageId, "--exact", "--accept-source-agreements") `
             -Wait -NoNewWindow -PassThru `
             -RedirectStandardOutput $outFile `
             -RedirectStandardError  "$outFile.err" `
@@ -286,14 +286,14 @@ function Invoke-WingetAction {
     }
 
     function Run-Winget {
-        param([string[]]$Args)
+        param([string[]]$WingetArgs)
         $outFile = "$env:TEMP\winget_out_$([System.IO.Path]::GetRandomFileName()).txt"
         $errFile = "$outFile.err"
 
-        Emit "Running: winget $($Args -join ' ')" ([System.Drawing.Color]::FromArgb(130,140,170))
+        Emit "Running: winget $($WingetArgs -join ' ')" ([System.Drawing.Color]::FromArgb(130,140,170))
 
         $proc = Start-Process -FilePath $wg `
-            -ArgumentList ($Args -join " ") `
+            -ArgumentList $WingetArgs `
             -Wait -NoNewWindow -PassThru `
             -RedirectStandardOutput $outFile `
             -RedirectStandardError  $errFile `
@@ -315,11 +315,74 @@ function Invoke-WingetAction {
         return $proc.ExitCode
     }
 
+    # Run winget de-elevated under the interactive user session via schtasks.
+    # Required for installers (e.g. Adobe Acrobat) that write per-user paths and
+    # fail with exit 1603 when launched from an elevated process.
+    function Run-Winget-AsUser {
+        param([string[]]$WingetArgs)
+
+        $taskName = "AutoConfigTool_Winget_$([System.IO.Path]::GetRandomFileName() -replace '\.','')"
+        $outFile  = "$env:TEMP\winget_asuser_$([System.IO.Path]::GetRandomFileName()).txt"
+        $exitFile = "$outFile.exit"
+        $cmdArgs  = $WingetArgs -join ' '
+
+        # Batch wrapper: run winget, write exit code to file so we can read it back
+        $script = "@echo off`r`n`"$wg`" $cmdArgs > `"$outFile`" 2>&1`r`necho %ERRORLEVEL% > `"$exitFile`"`r`n"
+        $batFile = "$env:TEMP\$taskName.bat"
+        [System.IO.File]::WriteAllText($batFile, $script, [System.Text.Encoding]::ASCII)
+
+        Emit "Installer requires user context - retrying de-elevated via Task Scheduler..." ([System.Drawing.Color]::Gold)
+        Emit "Running as user: winget $cmdArgs" ([System.Drawing.Color]::FromArgb(130,140,170))
+
+        try {
+            # Register a one-shot task that runs as the interactive user (no elevation)
+            $null = schtasks /Create /TN $taskName /TR "`"$batFile`"" /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
+            $null = schtasks /Run /TN $taskName 2>&1
+
+            # Poll until the exit code file appears (winget done) - max 10 minutes
+            $deadline = (Get-Date).AddMinutes(10)
+            while (-not (Test-Path $exitFile) -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+
+            if (-not (Test-Path $exitFile)) {
+                Emit "ERROR: Timed out waiting for de-elevated installer to finish." ([System.Drawing.Color]::Salmon)
+                return -1
+            }
+
+            # Stream captured output into the GUI
+            if (Test-Path $outFile) {
+                foreach ($line in (Get-Content $outFile)) {
+                    if ($line.Trim()) { Emit $line ([System.Drawing.Color]::FromArgb(220,225,240)) }
+                }
+            }
+
+            $exitCode = [int]((Get-Content $exitFile -Raw).Trim())
+            return $exitCode
+
+        } finally {
+            $null = schtasks /Delete /TN $taskName /F 2>&1
+            Remove-Item $batFile  -Force -ErrorAction SilentlyContinue
+            Remove-Item $outFile  -Force -ErrorAction SilentlyContinue
+            Remove-Item $exitFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     $argList  = @($Action, "--id", $PackageId, "--exact") + $ExtraArgs + @("--accept-source-agreements")
     $exitCode = Run-Winget $argList
 
     # Success: 0 = done, -1978335189 = already installed
     if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+
+    # Exit 1603 (winget code -1978335226): installer rejected the elevated context.
+    # Automatically retry de-elevated via Task Scheduler running as the interactive user.
+    if ($exitCode -eq -1978335226) {
+        $exitCode = Run-Winget-AsUser $argList
+        if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+        Emit "ERROR: De-elevated install also failed with exit code $exitCode" ([System.Drawing.Color]::Salmon)
+        return "error"
+    }
 
     # Retriable: stale/missing source cache or hash mismatch
     $retriableCodes = @(-1978335212, -1978334974, -1978335140)
@@ -352,22 +415,24 @@ function Install-WingetPackage {
     param(
         [string]$PackageId,
         [string]$DisplayName,
+        [string[]]$ExtraArgs = @(),
         [System.Windows.Forms.RichTextBox]$OutputBox,
         [System.Windows.Forms.Label]$StatusLabel
     )
     Write-Host "Installing $DisplayName..."
-    return Invoke-WingetAction "install" $PackageId $DisplayName @("--silent","--accept-package-agreements") -OutputBox $OutputBox -StatusLabel $StatusLabel
+    return Invoke-WingetAction "install" $PackageId $DisplayName (@("--silent","--accept-package-agreements") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
 function Uninstall-WingetPackage {
     param(
         [string]$PackageId,
         [string]$DisplayName,
+        [string[]]$ExtraArgs = @(),
         [System.Windows.Forms.RichTextBox]$OutputBox,
         [System.Windows.Forms.Label]$StatusLabel
     )
     Write-Host "Uninstalling $DisplayName..."
-    return Invoke-WingetAction "uninstall" $PackageId $DisplayName @("--silent") -OutputBox $OutputBox -StatusLabel $StatusLabel
+    return Invoke-WingetAction "uninstall" $PackageId $DisplayName (@("--silent") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
 # =============================================================================
@@ -816,6 +881,13 @@ function Revert_disable_edge_notifications {
 # =============================================================================
 function Get-TaskList {
     return @(
+        # ── Browser Policies ──────────────────────────────────────────────────
+        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser" },
+        [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser" },
+        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser" },
+        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser" },
+        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser" },
+        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser" },
         # ── Software ──────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="install_chrome";        name="Install Google Chrome";                   description="Installs Google Chrome via winget";                          group="Software" },
         [PSCustomObject]@{ id="install_acrobat";       name="Install Adobe Acrobat Reader";            description="Installs Adobe Acrobat Reader (64-bit) via winget";          group="Software" },
@@ -840,14 +912,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
-        [PSCustomObject]@{ id="power_high_performance";     name="High Performance Power + No Hibernate"; description="High Perf plan, disk timeout=0, hibernation disabled";    group="System" },
-        # ── Browser Policies ──────────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser" },
-        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser" }
+        [PSCustomObject]@{ id="power_high_performance";     name="High Performance Power + No Hibernate"; description="High Perf plan, disk timeout=0, hibernation disabled";    group="System" }
     )
 }
 
@@ -856,7 +921,7 @@ function Get-TaskList {
 # =============================================================================
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateFile = Join-Path $ScriptDir "task-state.json"
-$LogFile   = Join-Path $ScriptDir "taskrunner.log"
+$LogFile   = Join-Path $ScriptDir "autoconfigtool.log"
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
@@ -982,8 +1047,10 @@ $fontGroup  = New-Object System.Drawing.Font("Segoe UI", 7.5, [System.Drawing.Fo
 # =============================================================================
 # CARD UI HELPERS
 # =============================================================================
-$CardControls = @{}
-$ScanResults  = @{}
+$CardControls  = @{}
+$ScanResults   = @{}
+$GroupControls = @{}   # groupName -> @{ Header=panel; Checkbox=cb; Arrow=lbl; Cards=list; Collapsed=bool }
+$TaskGroup     = @{}   # taskId   -> groupName
 
 function Get-ScanColor([string]$r) {
     switch ($r) {
@@ -1015,6 +1082,55 @@ function Update-CardUI {
     }
     if ($ScanResult -eq "applied")     { $cc.Checkbox.Checked = $true  }
     if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
+    # Propagate to the group checkbox (Sync-GroupCheckboxFromItems defined below)
+    if ($cc.Group) { Sync-GroupCheckboxFromItems -GroupName $cc.Group }
+}
+
+# Repositions every header and card after a collapse/expand
+function Refresh-CardPositions {
+    $y = 4
+    $orderedGroups = $Tasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group } |
+                     ForEach-Object { $_.group } | Select-Object -Unique
+    foreach ($gn in $orderedGroups) {
+        $gc = $GroupControls[$gn]
+        if (-not $gc) { continue }
+        $gc.Header.Location = New-Object System.Drawing.Point(2, $y)
+        $y += $gc.Header.Height + 2
+        if (-not $gc.Collapsed) {
+            foreach ($c in $gc.Cards) {
+                $c.Location = New-Object System.Drawing.Point(2, $y)
+                $c.Visible  = $true
+                $y += $c.Height + 6
+            }
+        } else {
+            foreach ($c in $gc.Cards) { $c.Visible = $false }
+        }
+    }
+    $pnlScroll.AutoScrollMinSize = New-Object System.Drawing.Size(0, $y)
+}
+
+# Refreshes a group checkbox from the current checked state of its item checkboxes.
+function Sync-GroupCheckboxFromItems {
+    param([string]$GroupName)
+    $gc = $GroupControls[$GroupName]
+    if (-not $gc) { return }
+    $taskIds = $Tasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group -eq $GroupName } |
+               ForEach-Object { $_.id }
+    $checkedCount = 0
+    $total = 0
+    foreach ($tid in $taskIds) {
+        if ($CheckBoxes[$tid]) {
+            $total++
+            if ($CheckBoxes[$tid].Checked) { $checkedCount++ }
+        }
+    }
+    $gcb = $gc.Checkbox
+    $savedTag = $gcb.Tag   # preserve group name (or whatever was there)
+    $gcb.Tag = "syncing"
+    if     ($checkedCount -eq 0)      { $gcb.CheckState = [System.Windows.Forms.CheckState]::Unchecked     }
+    elseif ($checkedCount -eq $total) { $gcb.CheckState = [System.Windows.Forms.CheckState]::Checked       }
+    else                              { $gcb.CheckState = [System.Windows.Forms.CheckState]::Indeterminate }
+    $gcb.Tag = $savedTag   # restore (keeps group name intact for CheckedChanged handler)
 }
 
 # =============================================================================
@@ -1027,7 +1143,7 @@ $State = Load-State
 # MAIN FORM
 # =============================================================================
 $Form = New-Object System.Windows.Forms.Form
-$Form.Text            = "Task Runner"
+$Form.Text            = "Auto Config Tool"
 $Form.ClientSize      = New-Object System.Drawing.Size(960, 700)
 $Form.MinimumSize     = New-Object System.Drawing.Size(820, 560)
 $Form.BackColor       = $clrBg
@@ -1054,7 +1170,7 @@ $pnlHeader.BackColor = $clrPanel
 $root.Controls.Add($pnlHeader, 0, 0)
 
 $lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text      = "  Task Runner"
+$lblTitle.Text      = "  Auto Config Tool"
 $lblTitle.Font      = $fontTitle
 $lblTitle.ForeColor = $clrText
 $lblTitle.Dock      = "Fill"
@@ -1230,27 +1346,119 @@ $btnOpenLog.Location  = New-Object System.Drawing.Point(334, 7)
 $pnlButtons.Controls.Add($btnOpenLog)
 
 # =============================================================================
-# BUILD TASK CARDS  (with group headers)
+# BUILD TASK CARDS  (with collapsible group headers + group checkboxes)
 # =============================================================================
 $CheckBoxes   = @{}
 $cardY        = 4
 $currentGroup = ""
 
 foreach ($task in $Tasks) {
-    # ── Group header label ────────────────────────────────────────────────────
+    # ── Group header (collapsible) ────────────────────────────────────────────
     $grp = if ($task.PSObject.Properties["group"]) { $task.group } else { "" }
     if ($grp -and $grp -ne $currentGroup) {
         $currentGroup = $grp
-        $lblGrp = New-Object System.Windows.Forms.Label
-        $lblGrp.Text      = $grp.ToUpper()
-        $lblGrp.Font      = $fontGroup
-        $lblGrp.ForeColor = $clrAccent
-        $lblGrp.BackColor = $clrBg
-        $lblGrp.Size      = New-Object System.Drawing.Size(($pnlScroll.ClientSize.Width - 8), 20)
-        $lblGrp.Location  = New-Object System.Drawing.Point(6, ($cardY + 4))
-        $lblGrp.Anchor    = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-        $pnlScroll.Controls.Add($lblGrp)
-        $cardY += 26
+
+        # Register the group entry FIRST so item-cb handlers can reference it
+        $GroupControls[$grp] = @{
+            Header    = $null   # filled in below
+            Checkbox  = $null
+            Arrow     = $null
+            Cards     = [System.Collections.Generic.List[System.Windows.Forms.Panel]]::new()
+            Collapsed = $false
+        }
+
+        # Outer header panel
+        $pnlGrpHdr = New-Object System.Windows.Forms.Panel
+        $pnlGrpHdr.BackColor = $clrGroup
+        $pnlGrpHdr.Size      = New-Object System.Drawing.Size(($pnlScroll.ClientSize.Width - 8), 28)
+        $pnlGrpHdr.Location  = New-Object System.Drawing.Point(2, $cardY)
+        $pnlGrpHdr.Anchor    = [System.Windows.Forms.AnchorStyles]::Top -bor
+                               [System.Windows.Forms.AnchorStyles]::Left -bor
+                               [System.Windows.Forms.AnchorStyles]::Right
+        $pnlGrpHdr.Cursor    = "Hand"
+        $GroupControls[$grp].Header = $pnlGrpHdr
+
+        # Collapse arrow  (ASCII - no encoding issues)
+        $lblArrow = New-Object System.Windows.Forms.Label
+        $lblArrow.Text      = "[-]"
+        $lblArrow.Font      = $fontGroup
+        $lblArrow.ForeColor = $clrAccent
+        $lblArrow.BackColor = [System.Drawing.Color]::Transparent
+        $lblArrow.Size      = New-Object System.Drawing.Size(28, 28)
+        $lblArrow.Location  = New-Object System.Drawing.Point(4, 0)
+        $lblArrow.TextAlign = "MiddleCenter"
+        $pnlGrpHdr.Controls.Add($lblArrow)
+        $GroupControls[$grp].Arrow = $lblArrow
+
+        # Group checkbox (three-state: all / mixed / none)
+        $gcb = New-Object System.Windows.Forms.CheckBox
+        $gcb.ThreeState  = $true
+        $gcb.CheckState  = [System.Windows.Forms.CheckState]::Indeterminate
+        $gcb.Size        = New-Object System.Drawing.Size(18, 18)
+        $gcb.Location    = New-Object System.Drawing.Point(36, 5)
+        $gcb.BackColor   = [System.Drawing.Color]::Transparent
+        $gcb.Cursor      = "Hand"
+        $pnlGrpHdr.Controls.Add($gcb)
+        $GroupControls[$grp].Checkbox = $gcb
+
+        # Group name label
+        $lblGrpName = New-Object System.Windows.Forms.Label
+        $lblGrpName.Text      = $grp.ToUpper()
+        $lblGrpName.Font      = $fontGroup
+        $lblGrpName.ForeColor = $clrAccent
+        $lblGrpName.BackColor = [System.Drawing.Color]::Transparent
+        $lblGrpName.Location  = New-Object System.Drawing.Point(58, 0)
+        $lblGrpName.Size      = New-Object System.Drawing.Size(300, 28)
+        $lblGrpName.TextAlign = "MiddleLeft"
+        $pnlGrpHdr.Controls.Add($lblGrpName)
+
+        $pnlScroll.Controls.Add($pnlGrpHdr)
+        $cardY += 30
+
+        # ── Wire group checkbox: Tag holds group name; shared handler reads it ─
+        $gcb.Tag = $grp
+        $gcb.Add_CheckedChanged({
+            param($s, $e)
+            if ($s.Tag -eq "syncing") { return }
+            $myGroup     = $s.Tag
+            $wantChecked = ($s.CheckState -ne [System.Windows.Forms.CheckState]::Unchecked)
+            foreach ($tid in ($Tasks | Where-Object {
+                    $_.PSObject.Properties["group"] -and $_.group -eq $myGroup } |
+                    ForEach-Object { $_.id })) {
+                if ($CheckBoxes[$tid]) { $CheckBoxes[$tid].Checked = $wantChecked }
+            }
+            # Force binary state after a direct header click (skip indeterminate)
+            $s.Tag = "syncing"
+            $s.CheckState = if ($wantChecked) {
+                [System.Windows.Forms.CheckState]::Checked
+            } else {
+                [System.Windows.Forms.CheckState]::Unchecked
+            }
+            $s.Tag = $myGroup   # restore Tag to group name
+        })
+
+        # ── Wire collapse toggle; Tag on the panel holds group name ───────────
+        $pnlGrpHdr.Tag = $grp
+        $toggleCollapse = {
+            param($s, $e)
+            # Walk up to the panel that has the group Tag
+            $src = $s
+            while ($src -and -not ($src -is [System.Windows.Forms.Panel] -and
+                                   $src.Tag -and $src.Tag -is [string] -and
+                                   $GroupControls[$src.Tag])) {
+                $src = $src.Parent
+            }
+            if (-not $src) { return }
+            $myGroup = $src.Tag
+            $gc = $GroupControls[$myGroup]
+            $gc.Collapsed = -not $gc.Collapsed
+            $gc.Arrow.Text = if ($gc.Collapsed) { "[+]" } else { "[-]" }
+            Refresh-CardPositions
+            $pnlScroll.Refresh()
+        }
+        $pnlGrpHdr.Add_Click($toggleCollapse)
+        $lblArrow.Add_Click($toggleCollapse)
+        $lblGrpName.Add_Click($toggleCollapse)
     }
 
     $prop        = $State.PSObject.Properties[$task.id]
@@ -1277,6 +1485,17 @@ foreach ($task in $Tasks) {
     $cb.Checked   = $false
     $card.Controls.Add($cb)
     $CheckBoxes[$task.id] = $cb
+
+    # ── Item checkbox change -> refresh the group checkbox via Tag ────────────
+    if ($grp) {
+        $cb.Tag = $grp
+        $cb.Add_CheckedChanged({
+            param($s, $e)
+            if ($s.Tag -and $s.Tag -is [string] -and $GroupControls[$s.Tag]) {
+                Sync-GroupCheckboxFromItems -GroupName $s.Tag
+            }
+        })
+    }
 
     $lblName = New-Object System.Windows.Forms.Label
     $lblName.Text      = $task.name
@@ -1317,6 +1536,7 @@ foreach ($task in $Tasks) {
         Checkbox    = $cb
         LastChanged = $lblLast
         NoScan      = $noScan
+        Group       = $grp
     }
 
     $cardClick = {
@@ -1331,6 +1551,7 @@ foreach ($task in $Tasks) {
         if ($ctrl -isnot [System.Windows.Forms.CheckBox]) { $ctrl.Add_Click($cardClick) }
     }
 
+    if ($grp -and $GroupControls[$grp]) { $GroupControls[$grp].Cards.Add($card) }
     $pnlScroll.Controls.Add($card)
     $cardY += 84
 }
@@ -1372,6 +1593,9 @@ function Invoke-ScanAll {
         [System.Windows.Forms.Application]::DoEvents()
     }
 
+    # Sync group checkboxes from item checkbox states (already set by Update-CardUI above)
+    foreach ($gn in $GroupControls.Keys) { Sync-GroupCheckboxFromItems -GroupName $gn }
+
     Save-State $State
     return [PSCustomObject]@{ Applied = $applied; Pending = $pending; Errors = $errors }
 }
@@ -1379,8 +1603,22 @@ function Invoke-ScanAll {
 # =============================================================================
 # BUTTON EVENTS
 # =============================================================================
-$btnSelectAll.Add_Click({ foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $true  } })
-$btnSelectNone.Add_Click({ foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $false } })
+$btnSelectAll.Add_Click({
+    foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $true }
+    foreach ($gn in $GroupControls.Keys) {
+        $gc = $GroupControls[$gn]; $gc.Checkbox.Tag = "updating"
+        $gc.Checkbox.CheckState = [System.Windows.Forms.CheckState]::Checked
+        $gc.Checkbox.Tag = $null
+    }
+})
+$btnSelectNone.Add_Click({
+    foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $false }
+    foreach ($gn in $GroupControls.Keys) {
+        $gc = $GroupControls[$gn]; $gc.Checkbox.Tag = "updating"
+        $gc.Checkbox.CheckState = [System.Windows.Forms.CheckState]::Unchecked
+        $gc.Checkbox.Tag = $null
+    }
+})
 $btnClear.Add_Click({ $txtOutput.Clear() })
 $btnOpenLog.Add_Click({
     if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile }
@@ -1478,7 +1716,7 @@ $btnApply.Add_Click({
 # =============================================================================
 # LAUNCH
 # =============================================================================
-Write-Log "TaskRunner opened."
+Write-Log "AutoConfigTool opened."
 $Form.Add_Shown({
     $Form.Activate()
     $split.SplitterDistance = [int]($split.Width / 2)
