@@ -57,6 +57,30 @@ function Remove-RegValue {
     } catch { Write-Host "ERROR removing $Path\$Name : $($_.Exception.Message)"; return $false }
 }
 
+# ── OS Version Detection ───────────────────────────────────────────────────────
+# Detects Windows major version and build number once at startup.
+# $Script:OsMajor : 10 or 11
+# $Script:OsBuild : numeric build (e.g. 19045 for 22H2, 26100 for 24H2)
+# $Script:Is_Win11 : $true when running on Windows 11
+function Get-OsVersion {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $build = [int]($os.BuildNumber)
+        # Windows 11 starts at build 22000
+        $is11  = $build -ge 22000
+        $major = if ($is11) { 11 } else { 10 }
+        return [PSCustomObject]@{ Major = $major; Build = $build; Is11 = $is11 }
+    } catch {
+        # Fallback: read from registry
+        $build = [int](Get-RegValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber")
+        $is11  = $build -ge 22000
+        return [PSCustomObject]@{ Major = if ($is11) { 11 } else { 10 }; Build = $build; Is11 = $is11 }
+    }
+}
+$Script:OsInfo  = Get-OsVersion
+$Script:Is_Win11 = $Script:OsInfo.Is11
+$Script:OsBuild  = $Script:OsInfo.Build
+
 function Get-WingetPath {
     # The diagnostic confirmed winget lives at:
     # C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\winget.exe
@@ -1100,7 +1124,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the built-in Windows Notepad capability and symlinks it into WindowsApps"; group="Software" },
+        [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the built-in Windows Notepad capability and symlinks it into WindowsApps"; group="Software"; win11Only=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar" },
@@ -1109,19 +1133,19 @@ function Get-TaskList {
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar" },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar" },
         [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar" },
-        [PSCustomObject]@{ id="disable_widgets";       name="Disable Widgets Button";                 description="Hides the Widgets (news & interests) button from the taskbar"; group="Taskbar" },
+        [PSCustomObject]@{ id="disable_widgets";       name="Disable Widgets Button";                 description="Hides the Widgets (news & interests) button from the taskbar"; group="Taskbar"; win11Only=$true },
         [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer" },
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer" },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer" },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer" },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy"; win11Only=$true },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy" },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy" },
-        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy" },
-        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy" },
-        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy" },
-        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true },
+        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true },
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Sets AllowTelemetry=0 and disables the DiagTrack service"; group="Privacy" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
@@ -1271,6 +1295,7 @@ function Get-ScanColor([string]$r) {
         "applied"     { return $clrSuccess }
         "not-applied" { return $clrWarn    }
         "error"       { return $clrDanger  }
+        "n/a"         { return $clrUnknown }
         default       { return $clrUnknown }
     }
 }
@@ -1279,6 +1304,7 @@ function Get-ScanLabel([string]$r) {
         "applied"     { return "Active on this system" }
         "not-applied" { return "Not active"            }
         "error"       { return "Scan error"            }
+        "n/a"         { return "Windows 11 only"       }
         default       { return "Not scanned yet"       }
     }
 }
@@ -1328,7 +1354,7 @@ function Sync-GroupCheckboxFromItems {
     param([string]$GroupName)
     $gc = $GroupControls[$GroupName]
     if (-not $gc) { return }
-    $taskIds = $Tasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group -eq $GroupName } |
+    $taskIds = $VisibleTasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group -eq $GroupName } |
                ForEach-Object { $_.id }
     $checkedCount = 0
     $total = 0
@@ -1566,11 +1592,29 @@ $CheckBoxes   = @{}
 $cardY        = 4
 $currentGroup = ""
 
+# Pre-compute which tasks are visible on this OS so group headers can be
+# suppressed when every task in a group is Win11-only and we're on Win10.
+$VisibleTasks = $Tasks | Where-Object {
+    $isWin11Only = $_.PSObject.Properties["win11Only"] -and $_.win11Only
+    -not ($isWin11Only -and -not $Script:Is_Win11)
+}
+$VisibleTaskIds = @{}
+foreach ($t in $VisibleTasks) { $VisibleTaskIds[$t.id] = $true }
+
 foreach ($task in $Tasks) {
+    # ── Skip Win11-only tasks entirely on Windows 10 ──────────────────────────
+    $win11Only = $task.PSObject.Properties["win11Only"] -and $task.win11Only
+    if ($win11Only -and -not $Script:Is_Win11) { continue }
     # ── Group header (collapsible) ────────────────────────────────────────────
     $grp = if ($task.PSObject.Properties["group"]) { $task.group } else { "" }
     if ($grp -and $grp -ne $currentGroup) {
         $currentGroup = $grp
+
+        # Only render the header if this group has at least one visible task
+        $groupHasVisibleTask = ($VisibleTasks | Where-Object {
+            $_.PSObject.Properties["group"] -and $_.group -eq $grp
+        }).Count -gt 0
+        if (-not $groupHasVisibleTask) { continue }
 
         # Register the group entry FIRST so item-cb handlers can reference it
         $GroupControls[$grp] = @{
@@ -1778,7 +1822,9 @@ function Invoke-ScanAll {
     $applied = 0; $pending = 0; $errors = 0
 
     foreach ($task in $Tasks) {
-        $noScan = $task.PSObject.Properties["noScan"] -and $task.noScan
+        $noScan     = $task.PSObject.Properties["noScan"]     -and $task.noScan
+        $win11Only  = $task.PSObject.Properties["win11Only"]  -and $task.win11Only
+        if ($win11Only -and -not $Script:Is_Win11) { $ScanResults[$task.id] = "n/a"; continue }
         if ($noScan) { $ScanResults[$task.id] = "not-applied"; continue }
 
         if (-not $Silent) {
@@ -1863,7 +1909,10 @@ $btnApply.Add_Click({
     foreach ($task in $Tasks) {
         $cbChecked  = $CheckBoxes[$task.id].Checked
         $scanResult = $ScanResults[$task.id]
-        $noScan     = $task.PSObject.Properties["noScan"] -and $task.noScan
+        $noScan     = $task.PSObject.Properties["noScan"]    -and $task.noScan
+        $win11Only  = $task.PSObject.Properties["win11Only"] -and $task.win11Only
+
+        if ($win11Only -and -not $Script:Is_Win11) { $noChange.Add("$($task.name) (Windows 11 only - skipped)"); continue }
 
         if ($noScan) {
             # noScan tasks: checked = user wants to install, unchecked = skip
@@ -1934,12 +1983,23 @@ Write-Log "AutoConfigTool opened."
 $Form.Add_Shown({
     $Form.Activate()
     $split.SplitterDistance = [int]($split.Width / 2)
+
+    # Show detected OS in the output pane
+    $osLabel = "Windows $($Script:OsInfo.Major) (build $($Script:OsBuild))"
+    $txtOutput.SelectionColor = $clrSubtext
+    $txtOutput.AppendText("Detected OS: $osLabel`r`n")
+    if (-not $Script:Is_Win11) {
+        $txtOutput.SelectionColor = $clrUnknown
+        $txtOutput.AppendText("Windows 10 detected -- Windows 11-only tasks are disabled.`r`n")
+    }
+    $txtOutput.AppendText("`r`n")
+
     $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true
     $summary = "Startup scan: $($counts.Applied) active, $($counts.Pending) inactive"
     if ($counts.Errors -gt 0) { $summary += ", $($counts.Errors) errors" }
     $lblStatus.Text = $summary; $lblStatus.ForeColor = $clrSuccess
     $txtOutput.SelectionColor = $clrSubtext
     $txtOutput.AppendText("$summary`r`nToggle checkboxes to make changes, then click Apply Changes.`r`n")
-    Write-Log $summary
+    Write-Log "$summary  [$osLabel]"
 })
 [void]$Form.ShowDialog()
