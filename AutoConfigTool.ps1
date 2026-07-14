@@ -62,6 +62,12 @@ function Get-WingetPath {
     # C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\winget.exe
     # where.exe finds it but Test-Path on its output can fail due to trailing
     # whitespace/newlines. We now sanitise every candidate aggressively.
+    #
+    # IMPORTANT: a previous version used `return` inside ForEach-Object, which
+    # emits to the function pipeline instead of exiting -- so with multiple user
+    # profiles the function returned an Object[] and `Start-Process -FilePath $wg`
+    # failed with "Cannot convert 'System.Object[]' to 'System.String'". We now
+    # return the first match as a scalar string.
 
     function Test-WingetExe { param($p) return ($p -and (Test-Path ($p.Trim()) -PathType Leaf)) }
 
@@ -74,12 +80,11 @@ function Get-WingetPath {
     }
 
     # 2. All user profiles
-    Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notin @("Public","Default","Default User","All Users") } |
-        ForEach-Object {
-            $c = "$($_.FullName)\AppData\Local\Microsoft\WindowsApps\winget.exe"
-            if (Test-WingetExe $c) { return $c }
-        }
+    foreach ($profile in (Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notin @("Public","Default","Default User","All Users") })) {
+        $c = "$($profile.FullName)\AppData\Local\Microsoft\WindowsApps\winget.exe"
+        if (Test-WingetExe $c) { return $c }
+    }
 
     # 3. AppX package install location
     try {
@@ -475,11 +480,46 @@ function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" -
 function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 
 # ── Install Legacy Notepad ────────────────────────────────────────────────────
+# Installs the built-in Windows Notepad capability (System32\notepad.exe) and
+# drops a symlink in WindowsApps so anything pointing at the legacy path
+# resolves to the restored binary. Does NOT use winget -- the winget ID
+# "Microsoft.Notepad" is the new Store-based Notepad, which is the opposite
+# of what we want here.
 function Scan_install_notepad {
-    if (Test-WingetPackage "Microsoft.Notepad") { return "applied" } else { return "not-applied" }
+    $link = "$env:LOCALAPPDATA\Microsoft\WindowsApps\notepad.exe"
+    if (Test-Path $link) { return "applied" } else { return "not-applied" }
 }
-function Apply_install_notepad  { return Install-WingetPackage "Microsoft.Notepad" "Legacy Notepad" -OutputBox $txtOutput }
-function Revert_install_notepad { return Uninstall-WingetPackage "Microsoft.Notepad" "Legacy Notepad" -OutputBox $txtOutput }
+function Apply_install_notepad {
+    try {
+        Add-WindowsCapability -Online -Name "Microsoft.Windows.Notepad.System~~~~0.0.1.0" -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host "ERROR installing Notepad capability: $($_.Exception.Message)"
+        return "error"
+    }
+    $appsDir = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+    if (-not (Test-Path $appsDir)) { New-Item -Path $appsDir -ItemType Directory -Force | Out-Null }
+    Remove-Item "$appsDir\notepad.exe" -Force -ErrorAction SilentlyContinue
+    try {
+        New-Item -ItemType SymbolicLink -Path "$appsDir\notepad.exe" -Target "$env:SystemRoot\System32\notepad.exe" -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host "ERROR creating Notepad symlink: $($_.Exception.Message)"
+        return "error"
+    }
+    Write-Host "Legacy Notepad installed and symlinked into WindowsApps."
+    return "success"
+}
+function Revert_install_notepad {
+    $link = "$env:LOCALAPPDATA\Microsoft\WindowsApps\notepad.exe"
+    if (Test-Path $link) { Remove-Item $link -Force -ErrorAction SilentlyContinue }
+    try {
+        Remove-WindowsCapability -Online -Name "Microsoft.Windows.Notepad.System~~~~0.0.1.0" -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host "ERROR removing Notepad capability: $($_.Exception.Message)"
+        return "error"
+    }
+    Write-Host "Legacy Notepad capability removed."
+    return "success"
+}
 
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
@@ -874,6 +914,172 @@ function Revert_disable_edge_notifications {
     if ($ok) { return "success" } else { return "error" }
 }
 
+# ── Taskbar: Left Align ───────────────────────────────────────────────────────
+# TaskbarAl: 0=Left 1=Center -- desired: 0
+function Scan_taskbar_left_align {
+    $v = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_taskbar_left_align {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl" 0
+    Write-Host "Taskbar alignment set to Left."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_taskbar_left_align {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl" 1
+    Write-Host "Taskbar alignment restored to Center."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Disable Task View Button ──────────────────────────────────────────────────
+# ShowTaskViewButton: 0=Hidden 1=Shown -- desired: 0
+function Scan_disable_task_view {
+    $v = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_task_view {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0
+    Write-Host "Task View button hidden from taskbar."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_disable_task_view {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 1
+    Write-Host "Task View button restored to taskbar."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Disable Widgets ───────────────────────────────────────────────────────────
+# The HKCU\...\Explorer\Advanced\TaskbarDa value is locked by the UserChoice
+# Protection Driver (UCPD) on Win11 22H2+ and writes return "unauthorized
+# operation". The official GPO-mapped key is at HKLM\SOFTWARE\Policies\
+# Microsoft\Dsh ("Desktop Services Hub") with value AllowNewsAndInterests.
+# HKLM requires the script to be elevated -- which the rest of the HKLM
+# tweaks in this file already assume.
+function Scan_disable_widgets {
+    $v = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_widgets {
+    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
+    Write-Host "Widgets button hidden from taskbar (Dsh policy applied)."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_disable_widgets {
+    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 1
+    Write-Host "Widgets button restored to taskbar (Dsh policy removed)."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Disable Resume (Cross-Device Resume / Phone Link handoff) ─────────────────
+# This is the Win11 24H2+ "Resume" feature under Settings > Apps > Resume --
+# the cross-device handoff that pops up "you were doing X on your phone,
+# resume on this PC?" notifications and the related OneDrive doc handoff.
+#
+# Per-user setting lives at:
+#   HKCU\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration
+#   IsResumeAllowed           0 = off, 1 = on
+#   IsOneDriveResumeAllowed   0 = off, 1 = on  (per-app sub-toggle)
+#
+# We also enforce the machine-wide "Configure search on the taskbar" policy
+# at HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search\SearchOnTaskbarMode = 0
+# (Hide). NOTE: the user reported the path as
+#   HKLM\SOFTWARE\Microsoft\PolicyManager\default\Search\ConfigureSearchOnTaskbarMode
+# but that PolicyManager\default hive is a read-only CSP metadata snapshot,
+# not a writable settings location -- and the value name is actually
+# "SearchOnTaskbarMode" (not "KeySetHandleTagsInformation"). The
+# documented GPO-mapped writable path is the one we use below.
+function Scan_disable_resume {
+    $master    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed"
+    $onedrive  = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed"
+    $searchPol = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode"
+    if (($master -eq 0) -and ($onedrive -eq 0) -and ($searchPol -eq 0)) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_resume {
+    $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 0
+    $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 0
+    $ok3 = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode" 0
+    Write-Host "Cross-Device Resume disabled; search-on-taskbar policy set to Hide (0)."
+    if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
+}
+function Revert_disable_resume {
+    $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 1
+    $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 1
+    $ok3 = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode" 3
+    Write-Host "Cross-Device Resume re-enabled; search-on-taskbar policy restored to default (3 = Search box)."
+    if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
+}
+
+# ── Disable Show Recommended Files in Start ───────────────────────────────────
+# Start_TrackDocs: 0=Off 1=On -- desired: 0
+function Scan_disable_start_recommended {
+    $v = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_start_recommended {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 0
+    Write-Host "Recommended files hidden from Start menu."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_disable_start_recommended {
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 1
+    Write-Host "Recommended files restored in Start menu."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Disable Recommendations for Tips, Shortcuts, New Apps, and More ──────────
+# SubscribedContent-338388Enabled: 0=Off 1=On -- desired: 0
+function Scan_disable_start_tip_recs {
+    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_start_tip_recs {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 0
+    Write-Host "Start menu tip/shortcut/app recommendations disabled."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_disable_start_tip_recs {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 1
+    Write-Host "Start menu tip/shortcut/app recommendations re-enabled."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Disable Show Mobile Device in Start ───────────────────────────────────────
+# PhoneLink integration toggle: 0=Off 1=On -- desired: 0
+function Scan_disable_start_mobile {
+    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_ShowClassicMode"
+    # PhoneLink / Mobile device card lives under a separate CDM key
+    $v2 = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled"
+    if ($v2 -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_start_mobile {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 0
+    Write-Host "Mobile device card hidden from Start menu."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_disable_start_mobile {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 1
+    Write-Host "Mobile device card restored in Start menu."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Start Menu: List View / Turn off Categories (25H2+) ──────────────────────
+# Start_Layout: 0=Grid/Pinned 1=More Pins 2=More Recs (default)
+# On 25H2+ ShowAppListInStart: 0=Categories(default) 1=List -- desired: 1
+function Scan_start_list_view {
+    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart"
+    if ($v -eq 1) { return "applied" } else { return "not-applied" }
+}
+function Apply_start_list_view {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 1
+    Write-Host "Start menu switched to List view (categories disabled). Requires 25H2+."
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_start_list_view {
+    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 0
+    Write-Host "Start menu restored to Categories view."
+    if ($ok) { return "success" } else { return "error" }
+}
+
 # =============================================================================
 # TASK LIST  --  order controls display order in UI
 # defaultEnabled only matters for tasks where scan always returns "not-applied"
@@ -894,20 +1100,28 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the classic Windows Notepad via winget";            group="Software" },
+        [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the built-in Windows Notepad capability and symlinks it into WindowsApps"; group="Software" },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
+        [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar" },
         [PSCustomObject]@{ id="search_box_icon";       name="Shrink Search Box to Icon";              description="Sets taskbar search to icon mode; hides Cortana button";     group="Taskbar" },
         [PSCustomObject]@{ id="taskbar_never_combine"; name="Never Combine Taskbar Buttons";          description="Shows separate buttons for each window on the taskbar";      group="Taskbar" },
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar" },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar" },
+        [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar" },
+        [PSCustomObject]@{ id="disable_widgets";       name="Disable Widgets Button";                 description="Hides the Widgets (news & interests) button from the taskbar"; group="Taskbar" },
         [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer" },
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer" },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer" },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer" },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy" },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy" },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy" },
+        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy" },
+        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy" },
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Sets AllowTelemetry=0 and disables the DiagTrack service"; group="Privacy" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
