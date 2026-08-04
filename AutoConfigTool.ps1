@@ -43,14 +43,17 @@ $Script:IsElevated = $Script:CurrentPrincipal.IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not $Script:IsElevated) {
-    $scriptPath = $MyInvocation.MyCommand.Definition
+    $scriptPath = $PSCommandPath
+    if (-not $scriptPath) { $scriptPath = $MyInvocation.MyCommand.Definition }
+
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"")
+    if ($args -and $args.Count -gt 0) { $argList += $args }
+
     $psi = @{
         FilePath     = "powershell.exe"
-        ArgumentList = @(
-            "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", "`"$scriptPath`""
-        ) + $args
+        ArgumentList = $argList
         Verb         = "RunAs"
+        WorkingDirectory = (Split-Path -Parent $scriptPath)
     }
     try {
         Start-Process @psi -ErrorAction Stop
@@ -122,6 +125,7 @@ function Invoke-AsInteractiveUser {
     $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
     $taskName = "AutoConfigTool_HKCU_$tag"
     $scriptFile = "$env:TEMP\$taskName.ps1"
+    $batFile    = "$env:TEMP\$taskName.bat"
     $outFile    = "$env:TEMP\$taskName.out.txt"
     $doneFile   = "$outFile.done"
 
@@ -137,10 +141,17 @@ $Snippet
 "@
     [System.IO.File]::WriteAllText($scriptFile, $wrapper, [System.Text.Encoding]::UTF8)
 
+    # Redirection (>) only works reliably through cmd.exe. schtasks /TR passes
+    # its command straight to CreateProcess, not through a shell, so redirecting
+    # directly on the powershell.exe command line does not actually capture
+    # output -- it silently fails to redirect AND still shows a window despite
+    # -WindowStyle Hidden. Routing through a .bat (as the winget de-elevation
+    # path already does) fixes both problems.
+    $batContent = "@echo off`r`npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`" > `"$outFile`" 2>&1`r`n"
+    [System.IO.File]::WriteAllText($batFile, $batContent, [System.Text.Encoding]::ASCII)
+
     try {
-        $null = schtasks /Create /TN $taskName /TR `
-            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`" > `"$outFile`" 2>&1" `
-            /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
+        $null = schtasks /Create /TN $taskName /TR "`"$batFile`"" /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
         $null = schtasks /Run /TN $taskName 2>&1
 
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -160,7 +171,7 @@ $Snippet
         return $null
     } finally {
         $null = schtasks /Delete /TN $taskName /F 2>&1
-        Remove-Item $scriptFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $scriptFile, $batFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
     }
 }
 
