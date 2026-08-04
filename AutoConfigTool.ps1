@@ -1207,30 +1207,25 @@ function Revert_disable_task_view {
 }
 
 # ── Disable Widgets ───────────────────────────────────────────────────────────
-# Two things are needed to actually hide the button, not just one:
-#  1. The GPO-mapped policy HKLM\SOFTWARE\Policies\Microsoft\Dsh
-#     (AllowNewsAndInterests) -- this is the UCPD-safe way to influence the
-#     setting; HKCU\...\Explorer\Advanced\TaskbarDa is UCPD-protected and
-#     direct writes to it are silently rejected on Win11 22H2+.
-#  2. Explorer must reread policy and redraw the taskbar. The policy value
-#     alone does not do this live -- Explorer needs to be restarted (or the
-#     machine needs a gpupdate + logoff) before the button visibly
-#     disappears. We restart explorer.exe as the interactive user so the
-#     change is visible immediately without requiring a full logoff.
+# Targets HKCU\...\Explorer\Advanced\TaskbarDa directly -- this is the value
+# Explorer actually reads to show/hide the Widgets button (0 = hidden,
+# 1 = shown). Written via the de-elevated HKCU path (Set-RegValue routes
+# HKCU: writes through the interactive user's own token when this script is
+# elevated), then Explorer is restarted so the change is visible immediately.
 function Scan_disable_widgets {
-    $v = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests"
+    $v = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa"
     if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_widgets {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa" 0
     if ($ok) { Restart-ExplorerForInteractiveUser }
-    Write-Host "Widgets button hidden from taskbar (Dsh policy applied, Explorer restarted)."
+    Write-Host "Widgets button hidden from taskbar (TaskbarDa=0, Explorer restarted)."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_widgets {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 1
+    $ok = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa" 1
     if ($ok) { Restart-ExplorerForInteractiveUser }
-    Write-Host "Widgets button restored to taskbar (Dsh policy removed, Explorer restarted)."
+    Write-Host "Widgets button restored to taskbar (TaskbarDa=1, Explorer restarted)."
     if ($ok) { return "success" } else { return "error" }
 }
 
