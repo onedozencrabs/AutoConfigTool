@@ -125,33 +125,35 @@ function Invoke-AsInteractiveUser {
     $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
     $taskName = "AutoConfigTool_HKCU_$tag"
     $scriptFile = "$env:TEMP\$taskName.ps1"
-    $batFile    = "$env:TEMP\$taskName.bat"
     $outFile    = "$env:TEMP\$taskName.out.txt"
     $doneFile   = "$outFile.done"
 
     # Wrap so we always emit a completion marker even if the snippet throws.
+    # The snippet's own Write-Output lines are captured natively by PowerShell
+    # (assigned to a variable, then Out-File'd) rather than via shell
+    # redirection, so nothing here depends on cmd.exe -- which is what let us
+    # drop the .bat/cmd.exe hop and its visible console flash.
     $wrapper = @"
-try {
+`$__result = try {
 $Snippet
 } catch {
-    Write-Output "ERROR: `$(`$_.Exception.Message)"
-} finally {
-    Set-Content -Path '$doneFile' -Value 'done' -Encoding ASCII
+    "ERROR: `$(`$_.Exception.Message)"
 }
+`$__result | Out-File -FilePath '$outFile' -Encoding utf8
+Set-Content -Path '$doneFile' -Value 'done' -Encoding ASCII
 "@
     [System.IO.File]::WriteAllText($scriptFile, $wrapper, [System.Text.Encoding]::UTF8)
 
-    # Redirection (>) only works reliably through cmd.exe. schtasks /TR passes
-    # its command straight to CreateProcess, not through a shell, so redirecting
-    # directly on the powershell.exe command line does not actually capture
-    # output -- it silently fails to redirect AND still shows a window despite
-    # -WindowStyle Hidden. Routing through a .bat (as the winget de-elevation
-    # path already does) fixes both problems.
-    $batContent = "@echo off`r`npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`" > `"$outFile`" 2>&1`r`n"
-    [System.IO.File]::WriteAllText($batFile, $batContent, [System.Text.Encoding]::ASCII)
-
+    # IMPORTANT: no .bat/cmd.exe hop here. schtasks /TR launches powershell.exe
+    # directly via CreateProcess; -WindowStyle Hidden is honored for a directly
+    # launched powershell.exe (it was NOT honored when powershell.exe was
+    # itself launched by a visible cmd.exe host, which is what caused the
+    # console flash when this used to route through a .bat wrapper). The
+    # snippet writes its own output to $outFile via Out-File, so no shell
+    # redirection is required either.
     try {
-        $null = schtasks /Create /TN $taskName /TR "`"$batFile`"" /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
+        $taskCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`""
+        $null = schtasks /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
         $null = schtasks /Run /TN $taskName 2>&1
 
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -171,7 +173,32 @@ $Snippet
         return $null
     } finally {
         $null = schtasks /Delete /TN $taskName /F 2>&1
-        Remove-Item $scriptFile, $batFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $scriptFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Restarts explorer.exe as the interactive user so taskbar/policy changes
+# (e.g. Widgets button) become visible immediately instead of requiring a
+# full logoff. Runs de-elevated for the same reason HKCU access does: an
+# elevated Stop/Start-Process against explorer.exe can target the wrong
+# session or leave the interactive user without a shell.
+function Restart-ExplorerForInteractiveUser {
+    $snippet = @"
+try {
+    Get-Process -Name explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+    Start-Process explorer.exe
+    "OK"
+} catch {
+    "FAIL: `$(`$_.Exception.Message)"
+}
+"@
+    if ($Script:IsElevated) {
+        $null = Invoke-AsInteractiveUser -Snippet $snippet -TimeoutSeconds 15
+    } else {
+        Get-Process -Name explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Milliseconds 500
+        Start-Process explorer.exe
     }
 }
 
@@ -1180,24 +1207,30 @@ function Revert_disable_task_view {
 }
 
 # ── Disable Widgets ───────────────────────────────────────────────────────────
-# The HKCU\...\Explorer\Advanced\TaskbarDa value is locked by the UserChoice
-# Protection Driver (UCPD) on Win11 22H2+ and writes return "unauthorized
-# operation". The official GPO-mapped key is at HKLM\SOFTWARE\Policies\
-# Microsoft\Dsh ("Desktop Services Hub") with value AllowNewsAndInterests.
-# HKLM requires the script to be elevated -- which the rest of the HKLM
-# tweaks in this file already assume.
+# Two things are needed to actually hide the button, not just one:
+#  1. The GPO-mapped policy HKLM\SOFTWARE\Policies\Microsoft\Dsh
+#     (AllowNewsAndInterests) -- this is the UCPD-safe way to influence the
+#     setting; HKCU\...\Explorer\Advanced\TaskbarDa is UCPD-protected and
+#     direct writes to it are silently rejected on Win11 22H2+.
+#  2. Explorer must reread policy and redraw the taskbar. The policy value
+#     alone does not do this live -- Explorer needs to be restarted (or the
+#     machine needs a gpupdate + logoff) before the button visibly
+#     disappears. We restart explorer.exe as the interactive user so the
+#     change is visible immediately without requiring a full logoff.
 function Scan_disable_widgets {
     $v = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests"
     if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_widgets {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
-    Write-Host "Widgets button hidden from taskbar (Dsh policy applied)."
+    if ($ok) { Restart-ExplorerForInteractiveUser }
+    Write-Host "Widgets button hidden from taskbar (Dsh policy applied, Explorer restarted)."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_widgets {
     $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 1
-    Write-Host "Widgets button restored to taskbar (Dsh policy removed)."
+    if ($ok) { Restart-ExplorerForInteractiveUser }
+    Write-Host "Widgets button restored to taskbar (Dsh policy removed, Explorer restarted)."
     if ($ok) { return "success" } else { return "error" }
 }
 
