@@ -16,6 +16,77 @@
 #
 # SCAN  : return "applied" | "not-applied" | "error"
 # APPLY / REVERT : Write-Host for output, return "success" | "error"
+#
+# ELEVATION MODEL:
+#   The whole script relaunches itself elevated (UAC) on startup. This is
+#   required for HKLM writes and for winget to install machine-wide software.
+#   HOWEVER, when the process is elevated, "HKCU:" no longer reliably means
+#   "the interactive user's hive" -- it means the hive of whatever token the
+#   elevated process is running under, which can differ from the logged-in
+#   user's shell depending on how the tool was launched (scheduled task,
+#   RMM/deployment tool, "Run as different user", etc). So every HKCU: read
+#   and write is transparently routed through a de-elevated helper process
+#   that runs as the actual interactive user (same trick already used for
+#   winget's de-elevated fallback below). See Get-RegValue / Set-RegValue /
+#   Remove-RegValue.
+
+# ── Self-elevation ─────────────────────────────────────────────────────────────
+# Relaunch as administrator if not already elevated. Required so that:
+#   - HKLM: registry tasks succeed
+#   - winget can install/uninstall machine-wide software
+# User-scope (HKCU:) tasks are then run de-elevated as the interactive user
+# (see Get-RegValue/Set-RegValue/Remove-RegValue) so they still land in the
+# correct hive.
+$Script:CurrentPrincipal = New-Object Security.Principal.WindowsPrincipal(
+    [Security.Principal.WindowsIdentity]::GetCurrent())
+$Script:IsElevated = $Script:CurrentPrincipal.IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not $Script:IsElevated) {
+    $scriptPath = $MyInvocation.MyCommand.Definition
+    $psi = @{
+        FilePath     = "powershell.exe"
+        ArgumentList = @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", "`"$scriptPath`""
+        ) + $args
+        Verb         = "RunAs"
+    }
+    try {
+        Start-Process @psi -ErrorAction Stop
+    } catch {
+        # User cancelled the UAC prompt, or elevation otherwise failed.
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show(
+            "AutoConfigTool needs to run as Administrator (for HKLM changes and " +
+            "software installs via winget). Elevation was cancelled or failed.`n`n" +
+            "$($_.Exception.Message)",
+            "Administrator Required", "OK", "Error") | Out-Null
+    }
+    exit
+}
+
+# ── Interactive-user context (for de-elevated HKCU access) ────────────────────
+# Captures who is actually logged into the console session so HKCU: reads and
+# writes always target that user's hive, regardless of which account the
+# elevated process token belongs to.
+function Get-InteractiveUserName {
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        if ($cs.UserName) { return ($cs.UserName -split "\\")[-1] }
+    } catch {}
+    try {
+        # Fallback: explorer.exe always runs as the interactive user
+        $procOwner = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop |
+                     Select-Object -First 1
+        if ($procOwner) {
+            $ownerInfo = Invoke-CimMethod -InputObject $procOwner -MethodName GetOwner
+            if ($ownerInfo.User) { return $ownerInfo.User }
+        }
+    } catch {}
+    return $env:USERNAME
+}
+$Script:InteractiveUser = Get-InteractiveUserName
 
 # ── DPI awareness ─────────────────────────────────────────────────────────────
 Add-Type -TypeDefinition @"
@@ -34,14 +105,117 @@ Add-Type -AssemblyName System.Drawing
 # =============================================================================
 # HELPERS
 # =============================================================================
+function Test-IsHkcuPath {
+    param([string]$Path)
+    return $Path -match '^HKCU:'
+}
+
+# Runs a small PowerShell snippet as the interactive (non-elevated) user via a
+# one-shot Scheduled Task with /RL LIMITED, the same technique used elsewhere
+# in this script to de-elevate winget. Necessary because when this script is
+# elevated, "HKCU:" in-process does not reliably resolve to the logged-in
+# user's hive. Returns the raw stdout of the snippet (each Write-Output line),
+# or $null if the de-elevated call could not be completed.
+function Invoke-AsInteractiveUser {
+    param([string]$Snippet, [int]$TimeoutSeconds = 30)
+
+    $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
+    $taskName = "AutoConfigTool_HKCU_$tag"
+    $scriptFile = "$env:TEMP\$taskName.ps1"
+    $outFile    = "$env:TEMP\$taskName.out.txt"
+    $doneFile   = "$outFile.done"
+
+    # Wrap so we always emit a completion marker even if the snippet throws.
+    $wrapper = @"
+try {
+$Snippet
+} catch {
+    Write-Output "ERROR: `$(`$_.Exception.Message)"
+} finally {
+    Set-Content -Path '$doneFile' -Value 'done' -Encoding ASCII
+}
+"@
+    [System.IO.File]::WriteAllText($scriptFile, $wrapper, [System.Text.Encoding]::UTF8)
+
+    try {
+        $null = schtasks /Create /TN $taskName /TR `
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`" > `"$outFile`" 2>&1" `
+            /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
+        $null = schtasks /Run /TN $taskName 2>&1
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while (-not (Test-Path $doneFile) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 200
+        }
+
+        if (-not (Test-Path $doneFile)) {
+            Write-Host "ERROR: Timed out running de-elevated user-context operation."
+            return $null
+        }
+
+        if (Test-Path $outFile) { return Get-Content $outFile -Raw }
+        return ""
+    } catch {
+        Write-Host "ERROR launching de-elevated user-context operation: $($_.Exception.Message)"
+        return $null
+    } finally {
+        $null = schtasks /Delete /TN $taskName /F 2>&1
+        Remove-Item $scriptFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-RegValue {
     param([string]$Path, [string]$Name)
+
+    if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $esc = $Path -replace "'", "''"
+        $nameEsc = $Name -replace "'", "''"
+        $snippet = @"
+try {
+    `$v = Get-ItemPropertyValue -Path '$esc' -Name '$nameEsc' -ErrorAction Stop
+    Write-Output "VALUE:`$v"
+} catch {
+    Write-Output "NULL"
+}
+"@
+        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        if ($null -eq $raw) { return $null }
+        $line = ($raw -split "`r?`n" | Where-Object { $_ -match '^(VALUE:|NULL)' } | Select-Object -First 1)
+        if (-not $line -or $line -eq "NULL") { return $null }
+        return $line.Substring(6)
+    }
+
     try { return Get-ItemPropertyValue -Path $Path -Name $Name -ErrorAction Stop }
     catch { return $null }
 }
 
 function Set-RegValue {
     param([string]$Path, [string]$Name, $Value, [string]$Type = "DWord")
+
+    if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $esc     = $Path -replace "'", "''"
+        $nameEsc = $Name -replace "'", "''"
+        $valEsc  = "$Value" -replace "'", "''"
+        $typeEsc = $Type -replace "'", "''"
+        $snippet = @"
+try {
+    if (-not (Test-Path '$esc')) { New-Item -Path '$esc' -Force | Out-Null }
+    Set-ItemProperty -Path '$esc' -Name '$nameEsc' -Value '$valEsc' -Type '$typeEsc' -Force -ErrorAction Stop
+    Write-Output "OK"
+} catch {
+    Write-Output "FAIL: `$(`$_.Exception.Message)"
+}
+"@
+        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        if ($null -eq $raw) {
+            Write-Host "ERROR setting $Path\$Name : de-elevated user-context call failed"
+            return $false
+        }
+        if ($raw -match '^OK') { return $true }
+        Write-Host "ERROR setting $Path\$Name : $raw"
+        return $false
+    }
+
     try {
         if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
         Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -Force -ErrorAction Stop
@@ -51,6 +225,28 @@ function Set-RegValue {
 
 function Remove-RegValue {
     param([string]$Path, [string]$Name)
+
+    if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $esc     = $Path -replace "'", "''"
+        $nameEsc = $Name -replace "'", "''"
+        $snippet = @"
+try {
+    if (Test-Path '$esc') { Remove-ItemProperty -Path '$esc' -Name '$nameEsc' -Force -ErrorAction SilentlyContinue }
+    Write-Output "OK"
+} catch {
+    Write-Output "FAIL: `$(`$_.Exception.Message)"
+}
+"@
+        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        if ($null -eq $raw) {
+            Write-Host "ERROR removing $Path\$Name : de-elevated user-context call failed"
+            return $false
+        }
+        if ($raw -match '^OK') { return $true }
+        Write-Host "ERROR removing $Path\$Name : $raw"
+        return $false
+    }
+
     try {
         if (Test-Path $Path) { Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction SilentlyContinue }
         return $true
