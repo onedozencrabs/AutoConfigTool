@@ -177,6 +177,11 @@ function Start-HkcuWriteDefer {
 # scan mode to "scan-resolved" so the second (real) scan pass reads answers
 # from memory. In write-defer mode this just flushes the queued writes.
 function Stop-HkcuBatch {
+    param(
+        [System.Windows.Forms.RichTextBox]$OutputBox = $null,
+        [System.Windows.Forms.Label]$StatusLabel     = $null,
+        [string]$ProgressVerb = "Reading"
+    )
     $wasWriteDefer = ($Script:HkcuBatchMode -eq "write-defer")
 
     if ($Script:HkcuBatchQueue.Count -eq 0) {
@@ -229,7 +234,35 @@ try {
     }
 
     $combinedSnippet = $lines -join "`r`n"
-    $raw = Invoke-AsInteractiveUserOneShot -Snippet $combinedSnippet -TimeoutSeconds 60
+    $opCount = $Script:HkcuBatchQueue.Count
+
+    if ($StatusLabel) {
+        $StatusLabel.Text      = "$ProgressVerb $opCount user-scope setting(s)..."
+        $StatusLabel.ForeColor = $clrWarn
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    if ($OutputBox) {
+        $OutputBox.SelectionColor = $clrSubtext
+        $OutputBox.AppendText("$ProgressVerb $opCount user-scope (HKCU) setting(s) as the signed-in user, this can take a few seconds...`r`n")
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    $onTick = {
+        param($elapsed)
+        if ($StatusLabel) {
+            $StatusLabel.Text = "$ProgressVerb $opCount user-scope setting(s)... ($elapsed`s, still working)"
+        }
+        [System.Windows.Forms.Application]::DoEvents()
+    }.GetNewClosure()
+
+    $raw = Invoke-AsInteractiveUserOneShot -Snippet $combinedSnippet -TimeoutSeconds 60 -OnTick $onTick
+
+    if ($OutputBox) {
+        $OutputBox.SelectionColor = if ($null -eq $raw) { $clrDanger } else { $clrSubtext }
+        $OutputBox.AppendText($(if ($null -eq $raw) { "User-scope settings step failed or timed out.`r`n" } else { "User-scope settings applied.`r`n" }))
+        $OutputBox.SelectionColor = $clrText
+        [System.Windows.Forms.Application]::DoEvents()
+    }
 
     $Script:HkcuBatchResults = @{}
     if ($null -ne $raw) {
@@ -267,7 +300,11 @@ function Get-HkcuFailedTaskIds {
 # Scheduled Task (/RL LIMITED) as the interactive user, then deletes the task
 # immediately. Nothing is left running or scheduled afterward.
 function Invoke-AsInteractiveUserOneShot {
-    param([string]$Snippet, [int]$TimeoutSeconds = 60)
+    param(
+        [string]$Snippet,
+        [int]$TimeoutSeconds = 60,
+        [scriptblock]$OnTick = $null   # optional: called every ~200ms while waiting, receives elapsed seconds
+    )
 
     $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
     $taskName = "AutoConfigTool_HKCU_$tag"
@@ -306,9 +343,14 @@ objShell.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass 
         $null = schtasks /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
         $null = schtasks /Run /TN $taskName 2>&1
 
-        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $startTime = Get-Date
+        $deadline  = $startTime.AddSeconds($TimeoutSeconds)
         while (-not (Test-Path $doneFile) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 200
+            if ($OnTick) {
+                $elapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)
+                & $OnTick $elapsed
+            }
         }
 
         if (-not (Test-Path $doneFile)) {
@@ -2286,20 +2328,51 @@ function Invoke-ScanAll {
         if ($hasHkcu) { $hkcuTasks.Add($task) } else { $hklmTasks.Add($task) }
     }
 
+    # Total count of tasks that will actually be scanned and reported below,
+    # used for the "N of Total" progress prefix. This always shows -- it is
+    # NOT gated by $Silent. $Silent only suppresses the header/verify banner
+    # text around the scan (see callers), never the per-task progress line,
+    # so the user always has visible proof the app is working, including
+    # during the post-Apply "verify" pass that used to go silent.
+    $totalCount = $hklmTasks.Count + $hkcuTasks.Count
+    $taskNumBox = [PSCustomObject]@{ N = 0 }   # boxed so the closure below mutates the real counter, not a copy
+
+    if ($OutputBox) {
+        $OutputBox.SelectionColor = $clrSubtext
+        $OutputBox.AppendText("Scanning $totalCount task(s)...`r`n")
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    if ($lblStatus) {
+        $lblStatus.Text      = "Scanning $totalCount task(s)..."
+        $lblStatus.ForeColor = $clrWarn
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
     $reportScanResult = {
         param($Task, [string]$Result)
+        $taskNumBox.N++
+        $taskNum = $taskNumBox.N
         $ScanResults[$Task.id] = $Result
         Update-State $State $Task.id @{ ScanResult = $Result; LastScan = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
         $prop        = $State.PSObject.Properties[$Task.id]
         $lastChanged = if ($prop -and $prop.Value.LastChanged) { $prop.Value.LastChanged } else { "" }
         Update-CardUI -TaskId $Task.id -ScanResult $Result -LastChanged $lastChanged
-        if (-not $Silent) {
+
+        # Per-task progress ALWAYS prints, with numbering, regardless of
+        # $Silent -- this is what makes "Verifying state..." (which used to
+        # pass Silent=$true and go completely dark) show live progress too.
+        if ($OutputBox) {
             $OutputBox.SelectionColor = $clrSubtext
-            $OutputBox.AppendText("[$($Task.name)] ")
+            $OutputBox.AppendText("$taskNum of $totalCount`: [$($Task.name)] ")
             $OutputBox.SelectionColor = Get-ScanColor $Result
             $OutputBox.AppendText("$(Get-ScanLabel $Result)`r`n")
-            [System.Windows.Forms.Application]::DoEvents()
+            $OutputBox.ScrollToCaret()
         }
+        if ($lblStatus) {
+            $lblStatus.Text = "Scanning $totalCount task(s)... ($taskNum of $totalCount`: $($Task.name))"
+        }
+        [System.Windows.Forms.Application]::DoEvents()
+
         switch ($Result) {
             "applied"     { $counts.Applied++ }
             "not-applied" { $counts.Pending++ }
@@ -2317,7 +2390,7 @@ function Invoke-ScanAll {
     if ($hkcuTasks.Count -gt 0) {
         Start-HkcuBatch
         foreach ($task in $hkcuTasks) { $null = Invoke-Scan -TaskId $task.id }
-        Stop-HkcuBatch   # the ONE de-elevated process for this entire group
+        Stop-HkcuBatch -OutputBox $OutputBox -StatusLabel $lblStatus -ProgressVerb "Reading"   # the ONE de-elevated process for this entire group
         foreach ($task in $hkcuTasks) {
             $result = Invoke-Scan -TaskId $task.id   # served from the resolved table, no process launched
             & $reportScanResult $task $result
@@ -2441,7 +2514,7 @@ $btnApply.Add_Click({
     }
 
     # Flush every queued HKCU write in one de-elevated process now.
-    Stop-HkcuBatch
+    Stop-HkcuBatch -OutputBox $txtOutput -StatusLabel $lblStatus -ProgressVerb "Applying"
     $hkcuFailedTaskIds = Get-HkcuFailedTaskIds
     if ($hkcuFailedTaskIds) {
         $txtOutput.SelectionColor = $clrDanger
