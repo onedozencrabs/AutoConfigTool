@@ -113,26 +113,169 @@ function Test-IsHkcuPath {
     return $Path -match '^HKCU:'
 }
 
-# Runs a small PowerShell snippet as the interactive (non-elevated) user via a
-# one-shot Scheduled Task with /RL LIMITED, the same technique used elsewhere
-# in this script to de-elevate winget. Necessary because when this script is
-# elevated, "HKCU:" in-process does not reliably resolve to the logged-in
-# user's hive. Returns the raw stdout of the snippet (each Write-Output line),
-# or $null if the de-elevated call could not be completed.
-function Invoke-AsInteractiveUser {
-    param([string]$Snippet, [int]$TimeoutSeconds = 30)
+# =============================================================================
+# HKCU BATCHING (one de-elevated process per Scan / per Apply-Revert pass)
+# =============================================================================
+# No background agent, nothing persists between clicks or between app runs.
+# Instead, every HKCU:-targeting Get-RegValue/Set-RegValue/Remove-RegValue
+# call made during a batch window is queued in memory. At the end of the
+# window, ALL of them are combined into a single PowerShell script and
+# executed ONCE via a single one-shot Scheduled Task running as the
+# interactive user, and the task is deleted immediately afterward. This
+# collapses "one flash per HKCU read/write" (dozens per scan) down to at
+# most one flash per Scan click and one flash per Apply/Revert click.
+#
+# HOW IT WORKS (no changes needed to individual Scan_*/Apply_*/Revert_*
+# functions):
+#   1. Start-HkcuBatch turns on "recording" mode.
+#   2. Task functions run as normal (a first, throwaway pass) and call
+#      Get-RegValue/Set-RegValue/Remove-RegValue on HKCU: paths. In
+#      recording mode these do NOT spawn anything -- they just log the
+#      requested operation to a queue and return a placeholder (reads
+#      return $null, writes return $true).
+#   3. Stop-HkcuBatch takes everything queued, builds one script, runs it
+#      once de-elevated, and stores every result in a lookup table.
+#   4. The SAME task functions are re-run for real (Invoke-Scan and
+#      Invoke-Change already run once per task in a loop, so we just run
+#      that loop twice: once to record, once to execute for real). On the
+#      second pass, Get-RegValue/Set-RegValue/Remove-RegValue serve/apply
+#      from the resolved lookup table instead of touching the queue again.
+#
+# Apply/Revert use a second, simpler mode ("write-defer"): reads still
+# execute immediately (some Apply_*/Revert_* functions read one HKCU value
+# to decide how to set a different one, so reads can't be deferred), but
+# writes/removes are queued and flushed as a single batch after the whole
+# Apply/Revert loop finishes. This is safe because no task function in this
+# script reads back a value it just wrote within the same call.
+$Script:HkcuBatchMode    = "off"      # off | scan-record | scan-resolved | write-defer
+$Script:HkcuBatchQueue   = @()        # list of request descriptors (recording phase)
+$Script:HkcuBatchResults = @{}        # requestKey -> result string (resolved phase)
+$Script:HkcuCurrentTaskId = $null     # which task's Apply_/Revert_ is currently running (write-defer mode)
+
+function New-HkcuRequestKey {
+    param([string]$Op, [string]$Path, [string]$Name, [string]$Value, [string]$Type)
+    # Stable key so the same logical request made on both passes matches up.
+    return "$Op|$Path|$Name|$Value|$Type"
+}
+
+# Starts the two-pass scan batch (used by Invoke-ScanAll).
+function Start-HkcuBatch {
+    $Script:HkcuBatchMode    = "scan-record"
+    $Script:HkcuBatchQueue   = @()
+    $Script:HkcuBatchResults = @{}
+}
+
+# Starts the write-deferred batch (used by the Apply button). Reads execute
+# immediately; only writes/removes are queued for a single flush later.
+function Start-HkcuWriteDefer {
+    $Script:HkcuBatchMode    = "write-defer"
+    $Script:HkcuBatchQueue   = @()
+    $Script:HkcuBatchResults = @{}
+}
+
+# Runs every queued HKCU operation in ONE de-elevated process, then switches
+# scan mode to "scan-resolved" so the second (real) scan pass reads answers
+# from memory. In write-defer mode this just flushes the queued writes.
+function Stop-HkcuBatch {
+    $wasWriteDefer = ($Script:HkcuBatchMode -eq "write-defer")
+
+    if ($Script:HkcuBatchQueue.Count -eq 0) {
+        if (-not $wasWriteDefer) { $Script:HkcuBatchMode = "scan-resolved" }
+        return
+    }
+
+    $lines = @()
+    foreach ($req in $Script:HkcuBatchQueue) {
+        $key     = $req.Key
+        $keyEsc  = $key -replace "'", "''"
+        $pathEsc = $req.Path -replace "'", "''"
+        $nameEsc = $req.Name -replace "'", "''"
+
+        switch ($req.Op) {
+            "GET" {
+                $lines += @"
+try {
+    `$v = Get-ItemPropertyValue -Path '$pathEsc' -Name '$nameEsc' -ErrorAction Stop
+    Write-Output "KEY:$keyEsc|||VALUE:`$v"
+} catch {
+    Write-Output "KEY:$keyEsc|||NULL"
+}
+"@
+            }
+            "SET" {
+                $valEsc  = "$($req.Value)" -replace "'", "''"
+                $typeEsc = $req.Type -replace "'", "''"
+                $lines += @"
+try {
+    if (-not (Test-Path '$pathEsc')) { New-Item -Path '$pathEsc' -Force | Out-Null }
+    Set-ItemProperty -Path '$pathEsc' -Name '$nameEsc' -Value '$valEsc' -Type '$typeEsc' -Force -ErrorAction Stop
+    Write-Output "KEY:$keyEsc|||OK"
+} catch {
+    Write-Output "KEY:$keyEsc|||FAIL: `$(`$_.Exception.Message)"
+}
+"@
+            }
+            "REMOVE" {
+                $lines += @"
+try {
+    if (Test-Path '$pathEsc') { Remove-ItemProperty -Path '$pathEsc' -Name '$nameEsc' -Force -ErrorAction SilentlyContinue }
+    Write-Output "KEY:$keyEsc|||OK"
+} catch {
+    Write-Output "KEY:$keyEsc|||FAIL: `$(`$_.Exception.Message)"
+}
+"@
+            }
+        }
+    }
+
+    $combinedSnippet = $lines -join "`r`n"
+    $raw = Invoke-AsInteractiveUserOneShot -Snippet $combinedSnippet -TimeoutSeconds 60
+
+    $Script:HkcuBatchResults = @{}
+    if ($null -ne $raw) {
+        foreach ($line in ($raw -split "`r?`n")) {
+            if ($line -notmatch '^KEY:(.*?)\|\|\|(.*)$') { continue }
+            $Script:HkcuBatchResults[$Matches[1]] = $Matches[2]
+        }
+    }
+
+    if (-not $wasWriteDefer) { $Script:HkcuBatchMode = "scan-resolved" }
+}
+
+function Reset-HkcuBatch {
+    $Script:HkcuBatchMode     = "off"
+    $Script:HkcuBatchQueue    = @()
+    $Script:HkcuBatchResults  = @{}
+    $Script:HkcuCurrentTaskId = $null
+}
+
+# After Stop-HkcuBatch flushes a write-defer batch, returns the set of task
+# IDs that had at least one HKCU write/remove fail, so the caller can correct
+# any "success" it already reported before the real result was known.
+function Get-HkcuFailedTaskIds {
+    $failed = @{}
+    foreach ($req in $Script:HkcuBatchQueue) {
+        if (-not $req.TaskId) { continue }
+        if (-not $Script:HkcuBatchResults.ContainsKey($req.Key)) { continue }
+        $r = $Script:HkcuBatchResults[$req.Key]
+        if ($r -notmatch '^OK') { $failed[$req.TaskId] = $true }
+    }
+    return $failed.Keys
+}
+
+# Runs a combined multi-request PowerShell snippet ONCE via a single one-shot
+# Scheduled Task (/RL LIMITED) as the interactive user, then deletes the task
+# immediately. Nothing is left running or scheduled afterward.
+function Invoke-AsInteractiveUserOneShot {
+    param([string]$Snippet, [int]$TimeoutSeconds = 60)
 
     $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
     $taskName = "AutoConfigTool_HKCU_$tag"
     $scriptFile = "$env:TEMP\$taskName.ps1"
+    $vbsFile    = "$env:TEMP\$taskName.vbs"
     $outFile    = "$env:TEMP\$taskName.out.txt"
     $doneFile   = "$outFile.done"
 
-    # Wrap so we always emit a completion marker even if the snippet throws.
-    # The snippet's own Write-Output lines are captured natively by PowerShell
-    # (assigned to a variable, then Out-File'd) rather than via shell
-    # redirection, so nothing here depends on cmd.exe -- which is what let us
-    # drop the .bat/cmd.exe hop and its visible console flash.
     $wrapper = @"
 `$__result = try {
 $Snippet
@@ -144,15 +287,22 @@ Set-Content -Path '$doneFile' -Value 'done' -Encoding ASCII
 "@
     [System.IO.File]::WriteAllText($scriptFile, $wrapper, [System.Text.Encoding]::UTF8)
 
-    # IMPORTANT: no .bat/cmd.exe hop here. schtasks /TR launches powershell.exe
-    # directly via CreateProcess; -WindowStyle Hidden is honored for a directly
-    # launched powershell.exe (it was NOT honored when powershell.exe was
-    # itself launched by a visible cmd.exe host, which is what caused the
-    # console flash when this used to route through a .bat wrapper). The
-    # snippet writes its own output to $outFile via Out-File, so no shell
-    # redirection is required either.
+    # -WindowStyle Hidden on powershell.exe is unreliable: Windows creates
+    # the console before the process finishes starting, so it can still
+    # flash briefly -- this is a documented PowerShell limitation, not
+    # something fixable by tweaking flags further, and it's worse on
+    # builds where Windows Terminal is the default console host. The one
+    # launch mechanism that reliably never creates a console window is
+    # WScript.Shell.Run with window style 0, via a tiny VBScript wrapper.
+    $vbsEsc = $scriptFile -replace "'", "''"
+    $vbsContent = @"
+Set objShell = CreateObject("WScript.Shell")
+objShell.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$scriptFile""", 0, True
+"@
+    [System.IO.File]::WriteAllText($vbsFile, $vbsContent, [System.Text.Encoding]::ASCII)
+
     try {
-        $taskCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptFile`""
+        $taskCmd = "wscript.exe `"$vbsFile`""
         $null = schtasks /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
         $null = schtasks /Run /TN $taskName 2>&1
 
@@ -162,26 +312,27 @@ Set-Content -Path '$doneFile' -Value 'done' -Encoding ASCII
         }
 
         if (-not (Test-Path $doneFile)) {
-            Write-Host "ERROR: Timed out running de-elevated user-context operation."
+            Write-Host "ERROR: Timed out running de-elevated user-context batch."
             return $null
         }
 
         if (Test-Path $outFile) { return Get-Content $outFile -Raw }
         return ""
     } catch {
-        Write-Host "ERROR launching de-elevated user-context operation: $($_.Exception.Message)"
+        Write-Host "ERROR launching de-elevated user-context batch: $($_.Exception.Message)"
         return $null
     } finally {
+        # Always torn down immediately -- no task, script, or process is
+        # left behind once this returns.
         $null = schtasks /Delete /TN $taskName /F 2>&1
-        Remove-Item $scriptFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $scriptFile, $vbsFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
     }
 }
 
 # Restarts explorer.exe as the interactive user so taskbar/policy changes
-# (e.g. Widgets button) become visible immediately instead of requiring a
-# full logoff. Runs de-elevated for the same reason HKCU access does: an
-# elevated Stop/Start-Process against explorer.exe can target the wrong
-# session or leave the interactive user without a shell.
+# become visible immediately instead of requiring a full logoff. This is a
+# standalone one-shot call (not part of the HKCU batch) since it's rare and
+# only used by a couple of tasks.
 function Restart-ExplorerForInteractiveUser {
     $snippet = @"
 try {
@@ -194,7 +345,7 @@ try {
 }
 "@
     if ($Script:IsElevated) {
-        $null = Invoke-AsInteractiveUser -Snippet $snippet -TimeoutSeconds 15
+        $null = Invoke-AsInteractiveUserOneShot -Snippet $snippet -TimeoutSeconds 15
     } else {
         Get-Process -Name explorer -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep -Milliseconds 500
@@ -206,6 +357,20 @@ function Get-RegValue {
     param([string]$Path, [string]$Name)
 
     if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $key = New-HkcuRequestKey -Op "GET" -Path $Path -Name $Name -Value "" -Type ""
+
+        if ($Script:HkcuBatchMode -eq "scan-record") {
+            $Script:HkcuBatchQueue += [PSCustomObject]@{ Op="GET"; Path=$Path; Name=$Name; Value=""; Type=""; Key=$key }
+            return $null   # placeholder; real value comes from the resolved pass
+        }
+        if ($Script:HkcuBatchMode -eq "scan-resolved" -and $Script:HkcuBatchResults.ContainsKey($key)) {
+            $r = $Script:HkcuBatchResults[$key]
+            if ($r -eq "NULL" -or $r -notmatch '^VALUE:') { return $null }
+            return $r.Substring(6)
+        }
+
+        # Not inside a batch window (e.g. called ad hoc) -- fall back to a
+        # single one-shot call so the function still works correctly.
         $esc = $Path -replace "'", "''"
         $nameEsc = $Name -replace "'", "''"
         $snippet = @"
@@ -216,7 +381,7 @@ try {
     Write-Output "NULL"
 }
 "@
-        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        $raw = Invoke-AsInteractiveUserOneShot -Snippet $snippet
         if ($null -eq $raw) { return $null }
         $line = ($raw -split "`r?`n" | Where-Object { $_ -match '^(VALUE:|NULL)' } | Select-Object -First 1)
         if (-not $line -or $line -eq "NULL") { return $null }
@@ -231,6 +396,20 @@ function Set-RegValue {
     param([string]$Path, [string]$Name, $Value, [string]$Type = "DWord")
 
     if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $key = New-HkcuRequestKey -Op "SET" -Path $Path -Name $Name -Value "$Value" -Type $Type
+
+        if ($Script:HkcuBatchMode -eq "scan-record" -or $Script:HkcuBatchMode -eq "write-defer") {
+            $Script:HkcuBatchQueue += [PSCustomObject]@{ Op="SET"; Path=$Path; Name=$Name; Value=$Value; Type=$Type; Key=$key; TaskId=$Script:HkcuCurrentTaskId }
+            return $true   # placeholder; real result confirmed when the batch flushes
+        }
+        if ($Script:HkcuBatchMode -eq "scan-resolved" -and $Script:HkcuBatchResults.ContainsKey($key)) {
+            $r = $Script:HkcuBatchResults[$key]
+            if ($r -match '^OK') { return $true }
+            Write-Host "ERROR setting $Path\$Name : $r"
+            return $false
+        }
+
+        # Not inside a batch window -- fall back to a single one-shot call.
         $esc     = $Path -replace "'", "''"
         $nameEsc = $Name -replace "'", "''"
         $valEsc  = "$Value" -replace "'", "''"
@@ -244,7 +423,7 @@ try {
     Write-Output "FAIL: `$(`$_.Exception.Message)"
 }
 "@
-        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        $raw = Invoke-AsInteractiveUserOneShot -Snippet $snippet
         if ($null -eq $raw) {
             Write-Host "ERROR setting $Path\$Name : de-elevated user-context call failed"
             return $false
@@ -265,6 +444,19 @@ function Remove-RegValue {
     param([string]$Path, [string]$Name)
 
     if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $key = New-HkcuRequestKey -Op "REMOVE" -Path $Path -Name $Name -Value "" -Type ""
+
+        if ($Script:HkcuBatchMode -eq "scan-record" -or $Script:HkcuBatchMode -eq "write-defer") {
+            $Script:HkcuBatchQueue += [PSCustomObject]@{ Op="REMOVE"; Path=$Path; Name=$Name; Value=""; Type=""; Key=$key; TaskId=$Script:HkcuCurrentTaskId }
+            return $true
+        }
+        if ($Script:HkcuBatchMode -eq "scan-resolved" -and $Script:HkcuBatchResults.ContainsKey($key)) {
+            $r = $Script:HkcuBatchResults[$key]
+            if ($r -match '^OK') { return $true }
+            Write-Host "ERROR removing $Path\$Name : $r"
+            return $false
+        }
+
         $esc     = $Path -replace "'", "''"
         $nameEsc = $Name -replace "'", "''"
         $snippet = @"
@@ -275,7 +467,7 @@ try {
     Write-Output "FAIL: `$(`$_.Exception.Message)"
 }
 "@
-        $raw = Invoke-AsInteractiveUser -Snippet $snippet
+        $raw = Invoke-AsInteractiveUserOneShot -Snippet $snippet
         if ($null -eq $raw) {
             Write-Host "ERROR removing $Path\$Name : de-elevated user-context call failed"
             return $false
@@ -1373,25 +1565,25 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the built-in Windows Notepad capability and symlinks it into WindowsApps"; group="Software"; win11Only=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
-        [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar" },
-        [PSCustomObject]@{ id="search_box_icon";       name="Shrink Search Box to Icon";              description="Sets taskbar search to icon mode; hides Cortana button";     group="Taskbar" },
-        [PSCustomObject]@{ id="taskbar_never_combine"; name="Never Combine Taskbar Buttons";          description="Shows separate buttons for each window on the taskbar";      group="Taskbar" },
-        [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar" },
-        [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar" },
-        [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar" },
+        [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="search_box_icon";       name="Shrink Search Box to Icon";              description="Sets taskbar search to icon mode; hides Cortana button";     group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="taskbar_never_combine"; name="Never Combine Taskbar Buttons";          description="Shows separate buttons for each window on the taskbar";      group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_widgets";       name="Disable Widgets Button";                 description="Hides the Widgets (news & interests) button from the taskbar"; group="Taskbar"; win11Only=$true },
-        [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer" },
-        [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer" },
-        [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer" },
-        [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer" },
+        [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer"; hasHkcu=$true },
+        [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer"; hasHkcu=$true },
+        [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
+        [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy"; win11Only=$true },
-        [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy" },
-        [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy" },
-        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true },
-        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true },
-        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true },
-        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Sets AllowTelemetry=0 and disables the DiagTrack service"; group="Privacy" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
@@ -1485,7 +1677,9 @@ function Invoke-Change {
         return "error"
     }
     try {
+        $Script:HkcuCurrentTaskId = $TaskId
         $captured = & $fn *>&1
+        $Script:HkcuCurrentTaskId = $null
         $result   = "success"
         foreach ($line in $captured) {
             $lineStr = "$line"
@@ -1497,6 +1691,7 @@ function Invoke-Change {
         $OutputBox.ScrollToCaret()
         return $result
     } catch {
+        $Script:HkcuCurrentTaskId = $null
         $OutputBox.SelectionColor = $clrDanger
         $OutputBox.AppendText("ERROR: $($_.Exception.Message)`r`n")
         $OutputBox.SelectionColor = $clrText
@@ -2065,45 +2260,76 @@ foreach ($task in $Tasks) {
 # =============================================================================
 function Invoke-ScanAll {
     param([System.Windows.Forms.RichTextBox]$OutputBox, [bool]$Silent = $false)
-    $applied = 0; $pending = 0; $errors = 0
+    $counts = [PSCustomObject]@{ Applied = 0; Pending = 0; Errors = 0 }
 
+    # Split tasks into two explicit groups instead of running everything
+    # twice. Only the ~17 tasks tagged hasHkcu actually touch HKCU; running
+    # HKLM/winget-only tasks through a "recording" pass was pure waste (it
+    # was invoking winget list twice per install task) and gave no benefit,
+    # since those tasks never queue anything.
+    #   Group 1 (HKLM / winget / other): scans run once, in-process, exactly
+    #     like before this batching work was ever added.
+    #   Group 2 (HKCU): scans run once with reads QUEUED (not executed), then
+    #     ONE de-elevated process resolves every queued read, then results
+    #     are read back out of the resolved table with a second, cheap,
+    #     no-process pass over just these 17 tasks (Get-RegValue returns
+    #     instantly from memory on this second pass -- it does not relaunch
+    #     anything).
+    $hklmTasks = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $hkcuTasks = [System.Collections.Generic.List[PSCustomObject]]::new()
     foreach ($task in $Tasks) {
-        $noScan     = $task.PSObject.Properties["noScan"]     -and $task.noScan
-        $win11Only  = $task.PSObject.Properties["win11Only"]  -and $task.win11Only
+        $noScan    = $task.PSObject.Properties["noScan"]    -and $task.noScan
+        $win11Only = $task.PSObject.Properties["win11Only"] -and $task.win11Only
+        $hasHkcu   = $task.PSObject.Properties["hasHkcu"]   -and $task.hasHkcu
         if ($win11Only -and -not $Script:Is_Win11) { $ScanResults[$task.id] = "n/a"; continue }
         if ($noScan) { $ScanResults[$task.id] = "not-applied"; continue }
+        if ($hasHkcu) { $hkcuTasks.Add($task) } else { $hklmTasks.Add($task) }
+    }
 
+    $reportScanResult = {
+        param($Task, [string]$Result)
+        $ScanResults[$Task.id] = $Result
+        Update-State $State $Task.id @{ ScanResult = $Result; LastScan = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+        $prop        = $State.PSObject.Properties[$Task.id]
+        $lastChanged = if ($prop -and $prop.Value.LastChanged) { $prop.Value.LastChanged } else { "" }
+        Update-CardUI -TaskId $Task.id -ScanResult $Result -LastChanged $lastChanged
         if (-not $Silent) {
             $OutputBox.SelectionColor = $clrSubtext
-            $OutputBox.AppendText("[$($task.name)] ")
+            $OutputBox.AppendText("[$($Task.name)] ")
+            $OutputBox.SelectionColor = Get-ScanColor $Result
+            $OutputBox.AppendText("$(Get-ScanLabel $Result)`r`n")
             [System.Windows.Forms.Application]::DoEvents()
         }
+        switch ($Result) {
+            "applied"     { $counts.Applied++ }
+            "not-applied" { $counts.Pending++ }
+            default       { $counts.Errors++  }
+        }
+    }.GetNewClosure()
 
+    # ── Group 1: HKLM / winget / other -- single normal pass, unchanged cost ──
+    foreach ($task in $hklmTasks) {
         $result = Invoke-Scan -TaskId $task.id
-        $ScanResults[$task.id] = $result
-        Update-State $State $task.id @{ ScanResult = $result; LastScan = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+        & $reportScanResult $task $result
+    }
 
-        $prop        = $State.PSObject.Properties[$task.id]
-        $lastChanged = if ($prop -and $prop.Value.LastChanged) { $prop.Value.LastChanged } else { "" }
-        Update-CardUI -TaskId $task.id -ScanResult $result -LastChanged $lastChanged
-
-        if (-not $Silent) {
-            $OutputBox.SelectionColor = Get-ScanColor $result
-            $OutputBox.AppendText("$(Get-ScanLabel $result)`r`n")
+    # ── Group 2: HKCU -- one queue pass, one de-elevated flush, one cheap replay ──
+    if ($hkcuTasks.Count -gt 0) {
+        Start-HkcuBatch
+        foreach ($task in $hkcuTasks) { $null = Invoke-Scan -TaskId $task.id }
+        Stop-HkcuBatch   # the ONE de-elevated process for this entire group
+        foreach ($task in $hkcuTasks) {
+            $result = Invoke-Scan -TaskId $task.id   # served from the resolved table, no process launched
+            & $reportScanResult $task $result
         }
-        switch ($result) {
-            "applied"     { $applied++ }
-            "not-applied" { $pending++ }
-            default       { $errors++  }
-        }
-        [System.Windows.Forms.Application]::DoEvents()
+        Reset-HkcuBatch
     }
 
     # Sync group checkboxes from item checkbox states (already set by Update-CardUI above)
     foreach ($gn in $GroupControls.Keys) { Sync-GroupCheckboxFromItems -GroupName $gn }
 
     Save-State $State
-    return [PSCustomObject]@{ Applied = $applied; Pending = $pending; Errors = $errors }
+    return [PSCustomObject]@{ Applied = $counts.Applied; Pending = $counts.Pending; Errors = $counts.Errors }
 }
 
 # =============================================================================
@@ -2185,18 +2411,52 @@ $btnApply.Add_Click({
     $txtOutput.Clear()
     $successCount = 0; $failCount = 0
 
+    # HKCU writes made by Apply_*/Revert_* below are queued (not executed
+    # immediately) and flushed as ONE batch after the loop, so the whole
+    # Apply pass costs at most one de-elevated process instead of one per
+    # HKCU value. Non-HKCU work (HKLM, winget) still runs immediately and
+    # only once, in this single pass -- nothing is run twice.
+    #
+    # Because writes are only placeholders until the flush, "success" as
+    # reported by Invoke-Change during this loop is PROVISIONAL for any
+    # task that touched HKCU. We track those provisional results, then
+    # correct them (recompute counts, print a follow-up error line) once
+    # the batch has actually been flushed and we know the real outcome.
+    Start-HkcuWriteDefer
+    $provisional = @{}   # taskId -> @{ Name; Action; Result }
+
     foreach ($task in $toApply) {
         $result = Invoke-Change -TaskId $task.id -TaskName $task.name -Action "apply" -OutputBox $txtOutput -StatusLabel $lblStatus
+        $provisional[$task.id] = @{ Name = $task.name; Action = "applied" }
         $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
         if ($result -eq "success") { Update-State $State $task.id @{ LastChanged=$ts; LastAction="applied" }; $successCount++ }
-        else { $failCount++ }
+        else { $failCount++; $provisional.Remove($task.id) }   # already a hard failure, not provisional
     }
     foreach ($task in $toRevert) {
         $result = Invoke-Change -TaskId $task.id -TaskName $task.name -Action "revert" -OutputBox $txtOutput -StatusLabel $lblStatus
+        $provisional[$task.id] = @{ Name = $task.name; Action = "reverted" }
         $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
         if ($result -eq "success") { Update-State $State $task.id @{ LastChanged=$ts; LastAction="reverted" }; $successCount++ }
-        else { $failCount++ }
+        else { $failCount++; $provisional.Remove($task.id) }
     }
+
+    # Flush every queued HKCU write in one de-elevated process now.
+    Stop-HkcuBatch
+    $hkcuFailedTaskIds = Get-HkcuFailedTaskIds
+    if ($hkcuFailedTaskIds) {
+        $txtOutput.SelectionColor = $clrDanger
+        foreach ($tid in $hkcuFailedTaskIds) {
+            if (-not $provisional.ContainsKey($tid)) { continue }
+            $info = $provisional[$tid]
+            $txtOutput.AppendText("ERROR: $($info.Name) reported success but one or more registry changes actually failed (see details above / log).`r`n")
+            $successCount--
+            $failCount++
+            # Undo the optimistic state write so LastAction/LastChanged reflect reality.
+            Update-State $State $tid @{ LastAction = "error" }
+        }
+        $txtOutput.SelectionColor = $clrText
+    }
+    Reset-HkcuBatch
     if ($noChange.Count -gt 0) {
         $txtOutput.SelectionColor = $clrSubtext
         $txtOutput.AppendText("`r`nSkipped (no change): $($noChange -join ', ')`r`n")
