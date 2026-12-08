@@ -1003,13 +1003,17 @@ $Script:NotepadSettingsRel  = "AppData\Local\Packages\Microsoft.WindowsNotepad_8
 $Script:NotepadHiveMount    = "ACT_NotepadSettings"
 $Script:NotepadTypeBool     = [uint32]0x5F5E10B
 $Script:NotepadTypeU32      = [uint32]0x5F5E104
+$Script:NotepadTypeString   = [uint32]0x5F5E10C   # UTF-16, NULL terminated
 $Script:NotepadAppSettings = @(
     @{ Name="GhostFile";          Kind="bool"; Value=0 },  # When Notepad starts: start new session
     @{ Name="OpenFile";           Kind="u32";  Value=1 },  # Opening files: open in a new window
     @{ Name="FormattingEnabled";  Kind="bool"; Value=0 },  # Formatting (Markdown): off
     @{ Name="RecentFilesEnabled"; Kind="bool"; Value=0 },  # Recent files: off
     @{ Name="AutoCorrect";        Kind="bool"; Value=0 },  # Autocorrect: off
-    @{ Name="RewriteEnabled";     Kind="bool"; Value=0 }   # Writing tools (Rewrite): off
+    @{ Name="RewriteEnabled";     Kind="bool"; Value=0 },  # Writing tools (Rewrite): off
+    # Spell check: off (globally and for every per-extension override)
+    @{ Name="SpellCheckState";    Kind="string"; Match='"Enabled":false';
+       Value='{"Enabled":false,"FileExtensionsOverrides":[[".md",false],[".ass",false],[".lic",false],[".srt",false],[".lrc",false],[".txt",false]]}' }
 )
 $Script:NotepadPolicyValues = @(
     @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsHistory"; Value=1 },
@@ -1163,7 +1167,10 @@ function Scan_notepad_classic {
         foreach ($s in $Script:NotepadAppSettings) {
             $d = [ActNotepadReg]::Get($sub, $s.Name)
             if ($null -eq $d) { $ok = $false; continue }
-            if ($s.Kind -eq "u32") {
+            if ($s.Kind -eq "string") {
+                $txt = [System.Text.Encoding]::Unicode.GetString($d)
+                if ($txt -notlike "*$($s.Match)*") { $ok = $false }
+            } elseif ($s.Kind -eq "u32") {
                 if ($d.Length -lt 4 -or [BitConverter]::ToUInt32($d, 0) -ne [uint32]$s.Value) { $ok = $false }
             } else {
                 if ($d.Length -lt 1 -or $d[0] -ne [byte]$s.Value) { $ok = $false }
@@ -1192,7 +1199,9 @@ function Apply_notepad_classic {
         $failed = @()
         $ts = [BitConverter]::GetBytes([DateTime]::UtcNow.ToFileTimeUtc())
         foreach ($s in $Script:NotepadAppSettings) {
-            if ($s.Kind -eq "u32") {
+            if ($s.Kind -eq "string") {
+                $type = $Script:NotepadTypeString; $val = [System.Text.Encoding]::Unicode.GetBytes($s.Value + [char]0)
+            } elseif ($s.Kind -eq "u32") {
                 $type = $Script:NotepadTypeU32;  $val = [BitConverter]::GetBytes([uint32]$s.Value)
             } else {
                 $type = $Script:NotepadTypeBool; $val = [byte[]]@([byte]$s.Value)
@@ -1205,7 +1214,7 @@ function Apply_notepad_classic {
     if (-not $r.Ok) { Write-Host "ERROR: $($r.Error)"; $ok = $false }
     elseif ($r.Result) { Write-Host "ERROR writing Notepad settings: $($r.Result -join ', ')"; $ok = $false }
     if ($ok) {
-        Write-Host "Notepad set to: new session on start, files open in new window, formatting/recent files/autocorrect/writing tools off. Recent-document history disabled."
+        Write-Host "Notepad set to: new session on start, files open in new window, formatting/recent files/autocorrect/spell check/writing tools off. Recent-document history disabled."
         return "success"
     }
     return "error"
@@ -1829,7 +1838,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect and writing tools (AI). Also turns off Windows recent-document history. Close Notepad first."; group="Software"; win11Only=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Also turns off Windows recent-document history. Close Notepad first."; group="Software"; win11Only=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
