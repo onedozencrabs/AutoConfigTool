@@ -48,6 +48,12 @@
 #   that runs as the actual interactive user (same trick already used for
 #   winget's de-elevated fallback below). See Get-RegValue / Set-RegValue /
 #   Remove-RegValue.
+#
+# UPDATES:
+#   On launch (and from the Check for Updates button) the tool compares itself
+#   with AutoConfigTool.ps1 on the main branch of the public GitHub repo and
+#   offers to replace itself and restart. See the SELF-UPDATE section. Anything
+#   merged to main reaches every PC the next time the tool is opened.
 
 # ── Self-elevation ─────────────────────────────────────────────────────────────
 # Relaunch as administrator if not already elevated. Required so that:
@@ -2010,6 +2016,122 @@ function Write-Log {
 }
 
 # =============================================================================
+# SELF-UPDATE  (from the main branch of the public GitHub repo)
+# =============================================================================
+# Downloads AutoConfigTool.ps1 from main and compares it with this copy
+# (line endings ignored). If they differ, the user is offered the update; the
+# new file is checked for PowerShell syntax errors before it replaces this one,
+# the old copy is kept as AutoConfigTool.ps1.bak, and the tool restarts.
+# AutoConfigTool.bat next to this script is refreshed at the same time.
+# No token is needed because the repository is public.
+$Script:UpdateRepo   = "onedozencrabs/AutoConfigTool"
+$Script:UpdateBranch = "main"
+$Script:UpdateBase   = "https://raw.githubusercontent.com/$($Script:UpdateRepo)/$($Script:UpdateBranch)"
+$Script:SelfPath     = $MyInvocation.MyCommand.Path
+
+function Get-UpdateBytes {
+    param([string]$Url, [int]$TimeoutMs = 10000)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    # Query string sidesteps stale caches between the PC and GitHub
+    $req = [System.Net.HttpWebRequest]::Create("$Url`?nocache=$([DateTime]::UtcNow.Ticks)")
+    $req.Timeout          = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
+    $req.UserAgent        = "AutoConfigTool-Updater"
+    $req.Headers.Add("Cache-Control", "no-cache")
+    $resp = $req.GetResponse()
+    try {
+        $ms = New-Object System.IO.MemoryStream
+        $resp.GetResponseStream().CopyTo($ms)
+        return ,$ms.ToArray()
+    } finally { $resp.Close() }
+}
+
+function ConvertTo-UpdateText {
+    # Bytes -> text with BOM stripped and line endings unified, for comparing
+    param([byte[]]$Bytes)
+    $text = [System.Text.Encoding]::UTF8.GetString($Bytes)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    return ($text -replace "`r`n", "`n").TrimEnd()
+}
+
+function Get-UpdateInfo {
+    # Returns @{ Status = "update" | "current" | "error"; Message; PsBytes; BatBytes }
+    param([int]$TimeoutMs = 10000)
+    $info = @{ Status = "error"; Message = ""; PsBytes = $null; BatBytes = $null }
+    if (-not $Script:SelfPath -or -not (Test-Path $Script:SelfPath)) {
+        $info.Message = "Can't locate this script file on disk."
+        return $info
+    }
+    try {
+        $remote = Get-UpdateBytes "$($Script:UpdateBase)/AutoConfigTool.ps1" $TimeoutMs
+    } catch {
+        $info.Message = "Couldn't reach GitHub: $($_.Exception.Message)"
+        return $info
+    }
+    $remoteText = ConvertTo-UpdateText $remote
+    $localText  = ConvertTo-UpdateText ([System.IO.File]::ReadAllBytes($Script:SelfPath))
+    if ($remoteText -ceq $localText) {
+        $info.Status = "current"; $info.Message = "Auto Config Tool is up to date."
+        return $info
+    }
+
+    # Sanity-check the download before ever offering it
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$parseErrors)
+    if ($remoteText.Length -lt 1000 -or $remoteText -notmatch 'function Get-TaskList' -or
+        ($parseErrors -and $parseErrors.Count -gt 0)) {
+        $info.Message = "The version on GitHub failed validation, so it was not offered."
+        return $info
+    }
+
+    try { $info.BatBytes = Get-UpdateBytes "$($Script:UpdateBase)/AutoConfigTool.bat" $TimeoutMs } catch {}
+    $info.PsBytes = $remote
+    $info.Status  = "update"
+    $info.Message = "A newer version is available on GitHub ($($Script:UpdateRepo), $($Script:UpdateBranch) branch)."
+    return $info
+}
+
+function Install-Update {
+    # Replaces this script (and the .bat beside it) with the downloaded copies.
+    # Returns $true on success.
+    param($Info)
+    $self = $Script:SelfPath
+    $tmp  = "$self.new"
+    try {
+        [System.IO.File]::WriteAllBytes($tmp, $Info.PsBytes)
+        Copy-Item -LiteralPath $self -Destination "$self.bak" -Force -ErrorAction Stop
+        Move-Item -LiteralPath $tmp  -Destination $self -Force -ErrorAction Stop
+        Write-Log "Self-update: replaced $self (previous copy saved as $self.bak)."
+    } catch {
+        Write-Log "Self-update failed: $($_.Exception.Message)" "ERROR"
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+
+    $bat = Join-Path (Split-Path -Parent $self) "AutoConfigTool.bat"
+    if ($Info.BatBytes -and (Test-Path $bat)) {
+        try {
+            $newBat = ConvertTo-UpdateText $Info.BatBytes
+            if ($newBat.Length -gt 0 -and $newBat -cne (ConvertTo-UpdateText ([System.IO.File]::ReadAllBytes($bat)))) {
+                # cmd.exe wants CRLF line endings
+                [System.IO.File]::WriteAllText($bat, (($newBat -replace "`n", "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
+                Write-Log "Self-update: replaced $bat."
+            }
+        } catch { Write-Log "Self-update: couldn't update $bat ($($_.Exception.Message))" "WARN" }
+    }
+    return $true
+}
+
+function Restart-AutoConfigTool {
+    # This process is already elevated, so the new one is too (no UAC prompt)
+    Start-Process -FilePath "powershell.exe" `
+        -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$($Script:SelfPath)`"") `
+        -WorkingDirectory (Split-Path -Parent $Script:SelfPath)
+}
+
+# =============================================================================
 # STATE
 # =============================================================================
 function Load-State {
@@ -2321,6 +2443,22 @@ $lblSubtitle.Dock      = "Right"
 $lblSubtitle.Width     = 220
 $lblSubtitle.TextAlign = "MiddleRight"
 $pnlHeader.Controls.Add($lblSubtitle)
+
+$pnlUpdate = New-Object System.Windows.Forms.Panel
+$pnlUpdate.Dock    = "Right"
+$pnlUpdate.Width   = 150
+$pnlUpdate.Padding = New-Object System.Windows.Forms.Padding(0, 14, 12, 14)
+$pnlHeader.Controls.Add($pnlUpdate)
+
+$btnUpdate = New-Object System.Windows.Forms.Button
+$btnUpdate.Text      = "Check for Updates"
+$btnUpdate.Dock      = "Fill"
+$btnUpdate.FlatStyle = "Flat"
+$btnUpdate.FlatAppearance.BorderColor = $clrBorder
+$btnUpdate.BackColor = $clrCard
+$btnUpdate.ForeColor = $clrSubtext
+$btnUpdate.Font      = $fontSmall
+$pnlUpdate.Controls.Add($btnUpdate)
 
 # ── Body ──────────────────────────────────────────────────────────────────────
 $split = New-Object System.Windows.Forms.SplitContainer
@@ -3061,6 +3199,75 @@ $btnApply.Add_Click({
 })
 
 # =============================================================================
+# CHECK FOR UPDATES  (startup + button)
+# =============================================================================
+function Invoke-UpdateCheck {
+    # Returns $true when the tool is restarting into the new version.
+    param([bool]$Silent = $false)
+    if ($Script:ScanBusy -or -not $btnApply.Enabled) {
+        if (-not $Silent) {
+            $lblStatus.Text = "Finish the current scan or changes first."; $lblStatus.ForeColor = $clrWarn
+        }
+        return $false
+    }
+
+    $btnUpdate.Enabled = $false; $btnUpdate.Text = "Checking..."
+    $lblStatus.Text = "Checking GitHub for updates..."; $lblStatus.ForeColor = $clrSubtext
+    [System.Windows.Forms.Application]::DoEvents()
+    $timeout = if ($Silent) { 5000 } else { 15000 }
+    $info = Get-UpdateInfo -TimeoutMs $timeout
+    $btnUpdate.Enabled = $true; $btnUpdate.Text = "Check for Updates"
+    Write-Log "Update check: $($info.Status) - $($info.Message)"
+
+    switch ($info.Status) {
+        "current" {
+            $lblStatus.Text = $info.Message; $lblStatus.ForeColor = $clrSuccess
+            if (-not $Silent) {
+                $txtOutput.SelectionColor = $clrSuccess
+                $txtOutput.AppendText("$($info.Message)`r`n")
+            }
+            return $false
+        }
+        "error" {
+            $lblStatus.Text = "Update check failed (see output)"; $lblStatus.ForeColor = $clrWarn
+            $txtOutput.SelectionColor = $clrSubtext
+            $txtOutput.AppendText("Update check: $($info.Message)`r`n")
+            return $false
+        }
+    }
+
+    $txtOutput.SelectionColor = $clrAccent
+    $txtOutput.AppendText("$($info.Message)`r`n")
+    $lblStatus.Text = "Update available"; $lblStatus.ForeColor = $clrAccent
+    $answer = [System.Windows.Forms.MessageBox]::Show($Form,
+        "A newer version of Auto Config Tool is available on GitHub.`n`nUpdate now and restart the tool? Checkbox changes you haven't applied yet will be lost.",
+        "Update available",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Information)
+    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("Update skipped. Use Check for Updates to install it later.`r`n")
+        return $false
+    }
+
+    if (-not (Install-Update $info)) {
+        $lblStatus.Text = "Update failed (see log)"; $lblStatus.ForeColor = $clrWarn
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("Update failed; this version was left in place. See the log for details.`r`n")
+        return $false
+    }
+    $txtOutput.SelectionColor = $clrSuccess
+    $txtOutput.AppendText("Updated. Restarting...`r`n")
+    [System.Windows.Forms.Application]::DoEvents()
+    Write-Log "Restarting after self-update."
+    Restart-AutoConfigTool
+    $Form.Close()
+    return $true
+}
+
+$btnUpdate.Add_Click({ [void](Invoke-UpdateCheck -Silent $false) })
+
+# =============================================================================
 # LAUNCH
 # =============================================================================
 Write-Log "AutoConfigTool opened."
@@ -3077,6 +3284,9 @@ $Form.Add_Shown({
         $txtOutput.AppendText("Windows 10 detected -- Windows 11-only tasks are disabled.`r`n")
     }
     $txtOutput.AppendText("`r`n")
+
+    # Offer the latest version from GitHub before doing anything else
+    if (Invoke-UpdateCheck -Silent $true) { return }
 
     # Remove Group Policy values left by older versions of this tool
     $legacy = @(Remove-LegacyPolicyValues)
