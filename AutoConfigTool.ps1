@@ -270,6 +270,19 @@ try {
             if ($line -notmatch '^KEY:(.*?)\|\|\|(.*)$') { continue }
             $Script:HkcuBatchResults[$Matches[1]] = $Matches[2]
         }
+        foreach ($req in $Script:HkcuBatchQueue) {
+            if ($req.Op -eq "GET") { continue }
+            if (-not $Script:HkcuBatchResults.ContainsKey($req.Key)) { continue }
+            $r = $Script:HkcuBatchResults[$req.Key]
+            if ($r -match '^OK') { continue }
+            $msg = "HKCU $($req.Op) failed: $($req.Path)\$($req.Name) : $r"
+            if ($OutputBox) {
+                $OutputBox.SelectionColor = $clrDanger
+                $OutputBox.AppendText("$msg`r`n")
+                $OutputBox.SelectionColor = $clrText
+            }
+            if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log $msg "ERROR" }
+        }
     }
 
     if (-not $wasWriteDefer) { $Script:HkcuBatchMode = "scan-resolved" }
@@ -975,27 +988,70 @@ function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom"
 # Keeps the modern Windows 11 Notepad but makes it behave like the old one:
 # no session restore, no tabs (each file opens in a new window), and no
 # remembered open/unsaved tabs. Also stops Windows keeping recent-document
-# history. All values are HKCU. Revert removes the values so Windows/Notepad
-# fall back to their defaults.
-$Script:NotepadKey       = "HKCU:\Software\Microsoft\Notepad"
-$Script:NotepadPolicyKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+# history. Revert removes the values so Windows/Notepad fall back to their
+# defaults.
+#
+# The two recent-docs values live under HKCU\...\CurrentVersion\Policies,
+# which standard (non-elevated) users can read but NOT write. The normal
+# HKCU path runs writes de-elevated as the signed-in user, so those writes
+# fail. When elevated we instead write them directly into the signed-in
+# user's hive under HKEY_USERS\<SID> as admin.
+$Script:NotepadKey = "HKCU:\Software\Microsoft\Notepad"
 $Script:NotepadValues = @(
-    @{ Path=$Script:NotepadKey;       Name="EnableSessionRestore"; Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="RestoreSession";       Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="TabbedEditing";        Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="EnableTabs";           Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="ShowTabs";             Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="OpenNewWindow";        Value=1 },
-    @{ Path=$Script:NotepadKey;       Name="RememberOpenTabs";     Value=0 },
-    @{ Path=$Script:NotepadKey;       Name="RememberUnsavedTabs";  Value=0 },
-    @{ Path=$Script:NotepadPolicyKey; Name="NoRecentDocsHistory";  Value=1 },
-    @{ Path=$Script:NotepadPolicyKey; Name="NoRecentDocsMenu";     Value=1 }
+    @{ Policy=$false; Name="EnableSessionRestore"; Value=0 },
+    @{ Policy=$false; Name="RestoreSession";       Value=0 },
+    @{ Policy=$false; Name="TabbedEditing";        Value=0 },
+    @{ Policy=$false; Name="EnableTabs";           Value=0 },
+    @{ Policy=$false; Name="ShowTabs";             Value=0 },
+    @{ Policy=$false; Name="OpenNewWindow";        Value=1 },
+    @{ Policy=$false; Name="RememberOpenTabs";     Value=0 },
+    @{ Policy=$false; Name="RememberUnsavedTabs";  Value=0 },
+    @{ Policy=$true;  Name="NoRecentDocsHistory";  Value=1 },
+    @{ Policy=$true;  Name="NoRecentDocsMenu";     Value=1 }
 )
+$Script:InteractiveUserSid = $null
+
+# SID of the user who owns the desktop (explorer.exe) in this session.
+function Get-InteractiveUserSid {
+    if ($Script:InteractiveUserSid) { return $Script:InteractiveUserSid }
+    $sid = $null
+    try {
+        $session = (Get-Process -Id $PID).SessionId
+        $procs = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop
+        $p = $procs | Where-Object { $_.SessionId -eq $session } | Select-Object -First 1
+        if (-not $p) { $p = $procs | Select-Object -First 1 }
+        if ($p) {
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop
+            if ($o.Sid) { $sid = $o.Sid }
+        }
+    } catch {}
+    if (-not $sid) {
+        try {
+            $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+            if ($u) { $sid = ([System.Security.Principal.NTAccount]$u).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+        } catch {}
+    }
+    $Script:InteractiveUserSid = $sid
+    return $sid
+}
+
+function Get-NotepadValuePath {
+    param($Entry)
+    if (-not $Entry.Policy) { return $Script:NotepadKey }
+    $sub = "Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+    if ($Script:IsElevated) {
+        $sid = Get-InteractiveUserSid
+        if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) { return "Registry::HKEY_USERS\$sid\$sub" }
+        Write-Host "WARNING: could not find the signed-in user's registry hive; recent-docs policy may fail to write."
+    }
+    return "HKCU:\$sub"
+}
+
 function Scan_notepad_classic {
     # Read every value (no early return) so the HKCU batch scan queues them all.
     $allMatch = $true
     foreach ($e in $Script:NotepadValues) {
-        $v = Get-RegValue $e.Path $e.Name
+        $v = Get-RegValue (Get-NotepadValuePath $e) $e.Name
         if ($null -eq $v -or "$v" -ne "$($e.Value)") { $allMatch = $false }
     }
     if ($allMatch) { return "applied" } else { return "not-applied" }
@@ -1003,7 +1059,7 @@ function Scan_notepad_classic {
 function Apply_notepad_classic {
     $ok = $true
     foreach ($e in $Script:NotepadValues) {
-        if (-not (Set-RegValue $e.Path $e.Name $e.Value)) { $ok = $false }
+        if (-not (Set-RegValue (Get-NotepadValuePath $e) $e.Name $e.Value)) { $ok = $false }
     }
     Write-Host "Modern Notepad set to classic behavior (no tabs, no session restore); recent-document history disabled. Reopen Notepad to see the change."
     if ($ok) { return "success" } else { return "error" }
@@ -1011,7 +1067,7 @@ function Apply_notepad_classic {
 function Revert_notepad_classic {
     $ok = $true
     foreach ($e in $Script:NotepadValues) {
-        if (-not (Remove-RegValue $e.Path $e.Name)) { $ok = $false }
+        if (-not (Remove-RegValue (Get-NotepadValuePath $e) $e.Name)) { $ok = $false }
     }
     Write-Host "Notepad and recent-document settings restored to Windows defaults."
     if ($ok) { return "success" } else { return "error" }
