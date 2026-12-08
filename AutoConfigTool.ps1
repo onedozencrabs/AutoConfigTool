@@ -985,29 +985,36 @@ function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" -
 function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 
 # ── Modern Notepad: Classic Behavior ──────────────────────────────────────────
-# Keeps the modern Windows 11 Notepad but makes it behave like the old one:
-# no session restore, no tabs (each file opens in a new window), and no
-# remembered open/unsaved tabs. Also stops Windows keeping recent-document
-# history. Revert removes the values so Windows/Notepad fall back to their
-# defaults.
+# Windows 11 (Store) Notepad does NOT read HKCU\Software\Microsoft\Notepad.
+# Its settings live in an app hive:
+#   %LOCALAPPDATA%\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\Settings\settings.dat
+# Values sit under the hive's LocalState key and use custom registry types
+# (0x5F5E10B = 1-byte bool, 0x5F5E104 = uint32), each followed by an 8-byte
+# FILETIME. Ref: https://github.com/ogmini/Notepad-State-Library
+# The hive can only be edited while Notepad is closed, and needs admin
+# (reg load). Revert deletes the values so Notepad falls back to defaults.
 #
-# The two recent-docs values live under HKCU\...\CurrentVersion\Policies,
-# which standard (non-elevated) users can read but NOT write. The normal
-# HKCU path runs writes de-elevated as the signed-in user, so those writes
-# fail. When elevated we instead write them directly into the signed-in
-# user's hive under HKEY_USERS\<SID> as admin.
-$Script:NotepadKey = "HKCU:\Software\Microsoft\Notepad"
-$Script:NotepadValues = @(
-    @{ Policy=$false; Name="EnableSessionRestore"; Value=0 },
-    @{ Policy=$false; Name="RestoreSession";       Value=0 },
-    @{ Policy=$false; Name="TabbedEditing";        Value=0 },
-    @{ Policy=$false; Name="EnableTabs";           Value=0 },
-    @{ Policy=$false; Name="ShowTabs";             Value=0 },
-    @{ Policy=$false; Name="OpenNewWindow";        Value=1 },
-    @{ Policy=$false; Name="RememberOpenTabs";     Value=0 },
-    @{ Policy=$false; Name="RememberUnsavedTabs";  Value=0 },
-    @{ Policy=$true;  Name="NoRecentDocsHistory";  Value=1 },
-    @{ Policy=$true;  Name="NoRecentDocsMenu";     Value=1 }
+# Also sets two Explorer recent-docs policies for the signed-in user, and the
+# official machine policy that turns off Notepad's AI (writing tools):
+#   HKLM\SOFTWARE\Policies\WindowsNotepad  DisableAIFeatures=1
+# HKCU\...\CurrentVersion\Policies is read-only for standard users, so when
+# elevated those values are written as admin into HKEY_USERS\<SID>.
+$Script:NotepadSettingsRel  = "AppData\Local\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\Settings\settings.dat"
+$Script:NotepadHiveMount    = "ACT_NotepadSettings"
+$Script:NotepadTypeBool     = [uint32]0x5F5E10B
+$Script:NotepadTypeU32      = [uint32]0x5F5E104
+$Script:NotepadAppSettings = @(
+    @{ Name="GhostFile";          Kind="bool"; Value=0 },  # When Notepad starts: start new session
+    @{ Name="OpenFile";           Kind="u32";  Value=1 },  # Opening files: open in a new window
+    @{ Name="FormattingEnabled";  Kind="bool"; Value=0 },  # Formatting (Markdown): off
+    @{ Name="RecentFilesEnabled"; Kind="bool"; Value=0 },  # Recent files: off
+    @{ Name="AutoCorrect";        Kind="bool"; Value=0 },  # Autocorrect: off
+    @{ Name="RewriteEnabled";     Kind="bool"; Value=0 }   # Writing tools (Rewrite): off
+)
+$Script:NotepadPolicyValues = @(
+    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsHistory"; Value=1 },
+    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsMenu";    Value=1 },
+    @{ Hive="Machine"; Sub="SOFTWARE\Policies\WindowsNotepad";                            Name="DisableAIFeatures";   Value=1 }
 )
 $Script:InteractiveUserSid = $null
 
@@ -1035,42 +1042,200 @@ function Get-InteractiveUserSid {
     return $sid
 }
 
-function Get-NotepadValuePath {
+function Get-NotepadPolicyPath {
     param($Entry)
-    if (-not $Entry.Policy) { return $Script:NotepadKey }
-    $sub = "Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+    if ($Entry.Hive -eq "Machine") { return "HKLM:\$($Entry.Sub)" }
     if ($Script:IsElevated) {
         $sid = Get-InteractiveUserSid
-        if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) { return "Registry::HKEY_USERS\$sid\$sub" }
+        if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) { return "Registry::HKEY_USERS\$sid\$($Entry.Sub)" }
         Write-Host "WARNING: could not find the signed-in user's registry hive; recent-docs policy may fail to write."
     }
-    return "HKCU:\$sub"
+    return "HKCU:\$($Entry.Sub)"
+}
+
+# Raw registry access for Notepad's custom value types (.NET/PowerShell can't
+# write non-standard types).
+function Initialize-NotepadRegHelper {
+    if (([System.Management.Automation.PSTypeName]'ActNotepadReg').Type) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ActNotepadReg {
+    static readonly UIntPtr HKU = new UIntPtr(0x80000003u);
+    const int KEY_READ = 0x20019, KEY_ALL = 0xF003F;
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegOpenKeyEx(UIntPtr hKey, string sub, int opts, int sam, out UIntPtr res);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegCreateKeyEx(UIntPtr hKey, string sub, int reserved, string cls, int opts, int sam, IntPtr sec, out UIntPtr res, out int disp);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegQueryValueEx(UIntPtr hKey, string name, IntPtr reserved, out uint type, byte[] data, ref uint size);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegSetValueEx(UIntPtr hKey, string name, int reserved, uint type, byte[] data, int size);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegDeleteValue(UIntPtr hKey, string name);
+    [DllImport("advapi32.dll")] static extern int RegCloseKey(UIntPtr hKey);
+    public static byte[] Get(string sub, string name) {
+        UIntPtr h; uint type;
+        if (RegOpenKeyEx(HKU, sub, 0, KEY_READ, out h) != 0) return null;
+        try {
+            uint size = 0;
+            if (RegQueryValueEx(h, name, IntPtr.Zero, out type, null, ref size) != 0) return null;
+            byte[] d = new byte[size];
+            if (RegQueryValueEx(h, name, IntPtr.Zero, out type, d, ref size) != 0) return null;
+            return d;
+        } finally { RegCloseKey(h); }
+    }
+    public static int Set(string sub, string name, uint type, byte[] data) {
+        UIntPtr h; int disp;
+        int r = RegCreateKeyEx(HKU, sub, 0, null, 0, KEY_ALL, IntPtr.Zero, out h, out disp);
+        if (r != 0) return r;
+        try { return RegSetValueEx(h, name, 0, type, data, data.Length); } finally { RegCloseKey(h); }
+    }
+    public static int Delete(string sub, string name) {
+        UIntPtr h;
+        int r = RegOpenKeyEx(HKU, sub, 0, KEY_ALL, out h);
+        if (r == 2) return 0;   // key missing: nothing to delete
+        if (r != 0) return r;
+        try { r = RegDeleteValue(h, name); return (r == 2) ? 0 : r; } finally { RegCloseKey(h); }
+    }
+}
+"@
+}
+
+function Get-NotepadSettingsFile {
+    $profileDir = $null
+    $sid = Get-InteractiveUserSid
+    if ($sid) {
+        try { $profileDir = Get-ItemPropertyValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" "ProfileImagePath" -ErrorAction Stop } catch {}
+    }
+    if (-not $profileDir) { $profileDir = $env:USERPROFILE }
+    $f = Join-Path $profileDir $Script:NotepadSettingsRel
+    if (Test-Path $f) { return $f }
+    return $null
+}
+
+function Test-ModernNotepadRunning {
+    $p = Get-Process -Name Notepad -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -like "*Microsoft.WindowsNotepad*" } catch { $false }
+    }
+    return [bool]$p
+}
+
+# Loads Notepad's settings.dat, runs $Action with the LocalState subkey path
+# (relative to HKEY_USERS), then unloads. With -ReadOnly and the file locked
+# (Notepad open), reads from a temporary copy instead.
+# Returns @{ Ok=bool; Result=...; Error=string }.
+function Invoke-WithNotepadHive {
+    param([scriptblock]$Action, [switch]$ReadOnly)
+    if (-not $Script:IsElevated) { return @{ Ok=$false; Error="Editing Notepad's settings needs the tool to run as administrator." } }
+    $file = Get-NotepadSettingsFile
+    if (-not $file) { return @{ Ok=$false; Error="Notepad's settings file was not found. Open and close Notepad once, then try again." } }
+    Initialize-NotepadRegHelper
+    $mount = $Script:NotepadHiveMount
+    if (Test-Path "Registry::HKEY_USERS\$mount") { & reg.exe unload "HKU\$mount" 2>&1 | Out-Null }
+    $tmp = $null
+    & reg.exe load "HKU\$mount" "$file" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        if (-not $ReadOnly) { return @{ Ok=$false; Error="Could not open Notepad's settings file. Close Notepad and try again." } }
+        $tmp = Join-Path $env:TEMP "ACT_notepad_settings_$PID.dat"
+        try { Copy-Item $file $tmp -Force -ErrorAction Stop }
+        catch { return @{ Ok=$false; Error="Notepad's settings file is in use (Notepad is open)." } }
+        & reg.exe load "HKU\$mount" "$tmp" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item "$tmp*" -Force -ErrorAction SilentlyContinue
+            return @{ Ok=$false; Error="Could not read Notepad's settings file." }
+        }
+    }
+    try {
+        $res = & $Action "$mount\LocalState"
+        return @{ Ok=$true; Result=$res }
+    } finally {
+        [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+        & reg.exe unload "HKU\$mount" 2>&1 | Out-Null
+        if ($tmp) { Remove-Item "$tmp*" -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Scan_notepad_classic {
-    # Read every value (no early return) so the HKCU batch scan queues them all.
     $allMatch = $true
-    foreach ($e in $Script:NotepadValues) {
-        $v = Get-RegValue (Get-NotepadValuePath $e) $e.Name
+    foreach ($e in $Script:NotepadPolicyValues) {
+        $v = Get-RegValue (Get-NotepadPolicyPath $e) $e.Name
         if ($null -eq $v -or "$v" -ne "$($e.Value)") { $allMatch = $false }
     }
+    $r = Invoke-WithNotepadHive -ReadOnly -Action {
+        param($sub)
+        $ok = $true
+        foreach ($s in $Script:NotepadAppSettings) {
+            $d = [ActNotepadReg]::Get($sub, $s.Name)
+            if ($null -eq $d) { $ok = $false; continue }
+            if ($s.Kind -eq "u32") {
+                if ($d.Length -lt 4 -or [BitConverter]::ToUInt32($d, 0) -ne [uint32]$s.Value) { $ok = $false }
+            } else {
+                if ($d.Length -lt 1 -or $d[0] -ne [byte]$s.Value) { $ok = $false }
+            }
+        }
+        $ok
+    }
+    if (-not $r.Ok) {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log "Scan [notepad_classic]: $($r.Error)" "WARN" }
+        $allMatch = $false
+    } elseif (-not $r.Result) { $allMatch = $false }
     if ($allMatch) { return "applied" } else { return "not-applied" }
 }
+
 function Apply_notepad_classic {
-    $ok = $true
-    foreach ($e in $Script:NotepadValues) {
-        if (-not (Set-RegValue (Get-NotepadValuePath $e) $e.Name $e.Value)) { $ok = $false }
+    if (Test-ModernNotepadRunning) {
+        Write-Host "ERROR: Notepad is open. Close all Notepad windows and apply again."
+        return "error"
     }
-    Write-Host "Modern Notepad set to classic behavior (no tabs, no session restore); recent-document history disabled. Reopen Notepad to see the change."
-    if ($ok) { return "success" } else { return "error" }
+    $ok = $true
+    foreach ($e in $Script:NotepadPolicyValues) {
+        if (-not (Set-RegValue (Get-NotepadPolicyPath $e) $e.Name $e.Value)) { $ok = $false }
+    }
+    $r = Invoke-WithNotepadHive -Action {
+        param($sub)
+        $failed = @()
+        $ts = [BitConverter]::GetBytes([DateTime]::UtcNow.ToFileTimeUtc())
+        foreach ($s in $Script:NotepadAppSettings) {
+            if ($s.Kind -eq "u32") {
+                $type = $Script:NotepadTypeU32;  $val = [BitConverter]::GetBytes([uint32]$s.Value)
+            } else {
+                $type = $Script:NotepadTypeBool; $val = [byte[]]@([byte]$s.Value)
+            }
+            $rc = [ActNotepadReg]::Set($sub, $s.Name, $type, [byte[]]($val + $ts))
+            if ($rc -ne 0) { $failed += "$($s.Name) (code $rc)" }
+        }
+        $failed
+    }
+    if (-not $r.Ok) { Write-Host "ERROR: $($r.Error)"; $ok = $false }
+    elseif ($r.Result) { Write-Host "ERROR writing Notepad settings: $($r.Result -join ', ')"; $ok = $false }
+    if ($ok) {
+        Write-Host "Notepad set to: new session on start, files open in new window, formatting/recent files/autocorrect/writing tools off. Recent-document history disabled."
+        return "success"
+    }
+    return "error"
 }
+
 function Revert_notepad_classic {
-    $ok = $true
-    foreach ($e in $Script:NotepadValues) {
-        if (-not (Remove-RegValue (Get-NotepadValuePath $e) $e.Name)) { $ok = $false }
+    if (Test-ModernNotepadRunning) {
+        Write-Host "ERROR: Notepad is open. Close all Notepad windows and revert again."
+        return "error"
     }
-    Write-Host "Notepad and recent-document settings restored to Windows defaults."
-    if ($ok) { return "success" } else { return "error" }
+    $ok = $true
+    foreach ($e in $Script:NotepadPolicyValues) {
+        if (-not (Remove-RegValue (Get-NotepadPolicyPath $e) $e.Name)) { $ok = $false }
+    }
+    $r = Invoke-WithNotepadHive -Action {
+        param($sub)
+        $failed = @()
+        foreach ($s in $Script:NotepadAppSettings) {
+            $rc = [ActNotepadReg]::Delete($sub, $s.Name)
+            if ($rc -ne 0) { $failed += "$($s.Name) (code $rc)" }
+        }
+        $failed
+    }
+    if (-not $r.Ok) { Write-Host "ERROR: $($r.Error)"; $ok = $false }
+    elseif ($r.Result) { Write-Host "ERROR resetting Notepad settings: $($r.Result -join ', ')"; $ok = $false }
+    if ($ok) {
+        Write-Host "Notepad settings and recent-document policies restored to Windows defaults."
+        return "success"
+    }
+    return "error"
 }
 
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
@@ -1664,7 +1829,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Configures the modern Notepad to work like the old one (no tabs, no session restore, new window per file) and turns off recent-document history"; group="Software"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect and writing tools (AI). Also turns off Windows recent-document history. Close Notepad first."; group="Software"; win11Only=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
