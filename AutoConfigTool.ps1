@@ -1735,6 +1735,11 @@ function Revert_disable_widgets {
 #   IsResumeAllowed           0 = off, 1 = on
 #   IsOneDriveResumeAllowed   0 = off, 1 = on  (per-app sub-toggle)
 #
+# The taskbar app button for Resume (Settings > Personalization > Taskbar >
+# Taskbar items > Resume) is a separate per-user value:
+#   HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
+#   IsEnabled                 0 = off, 1 = on (default)
+#
 # Older versions also set the "Configure search on the taskbar" policy
 # (HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search\SearchOnTaskbarMode),
 # which locked the taskbar search setting as "managed by your organization".
@@ -1743,19 +1748,22 @@ function Revert_disable_widgets {
 function Scan_disable_resume {
     $master    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed"
     $onedrive  = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed"
-    if (($master -eq 0) -and ($onedrive -eq 0)) { return "applied" } else { return "not-applied" }
+    $button    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled"
+    if (($master -eq 0) -and ($onedrive -eq 0) -and ($null -ne $button -and [int]$button -eq 0)) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_resume {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 0
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 0
-    Write-Host "Cross-Device Resume disabled."
-    if ($ok1 -and $ok2) { return "success" } else { return "error" }
+    $ok3 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled" 0
+    Write-Host "Cross-Device Resume disabled; Resume taskbar button turned off."
+    if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
 }
 function Revert_disable_resume {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 1
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 1
-    Write-Host "Cross-Device Resume re-enabled."
-    if ($ok1 -and $ok2) { return "success" } else { return "error" }
+    $ok3 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled" 1
+    Write-Host "Cross-Device Resume re-enabled; Resume taskbar button turned on."
+    if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
 }
 
 # ── Disable Show Recommended Files in Start ───────────────────────────────────
@@ -1935,7 +1943,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
