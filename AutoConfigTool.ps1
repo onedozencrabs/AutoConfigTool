@@ -971,46 +971,50 @@ function Scan_install_zoom {
 function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 
-# ── Install Legacy Notepad ────────────────────────────────────────────────────
-# Installs the built-in Windows Notepad capability (System32\notepad.exe) and
-# drops a symlink in WindowsApps so anything pointing at the legacy path
-# resolves to the restored binary. Does NOT use winget -- the winget ID
-# "Microsoft.Notepad" is the new Store-based Notepad, which is the opposite
-# of what we want here.
-function Scan_install_notepad {
-    $link = "$env:LOCALAPPDATA\Microsoft\WindowsApps\notepad.exe"
-    if (Test-Path $link) { return "applied" } else { return "not-applied" }
+# ── Modern Notepad: Classic Behavior ──────────────────────────────────────────
+# Keeps the modern Windows 11 Notepad but makes it behave like the old one:
+# no session restore, no tabs (each file opens in a new window), and no
+# remembered open/unsaved tabs. Also stops Windows keeping recent-document
+# history. All values are HKCU. Revert removes the values so Windows/Notepad
+# fall back to their defaults.
+$Script:NotepadKey       = "HKCU:\Software\Microsoft\Notepad"
+$Script:NotepadPolicyKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+$Script:NotepadValues = @(
+    @{ Path=$Script:NotepadKey;       Name="EnableSessionRestore"; Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="RestoreSession";       Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="TabbedEditing";        Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="EnableTabs";           Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="ShowTabs";             Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="OpenNewWindow";        Value=1 },
+    @{ Path=$Script:NotepadKey;       Name="RememberOpenTabs";     Value=0 },
+    @{ Path=$Script:NotepadKey;       Name="RememberUnsavedTabs";  Value=0 },
+    @{ Path=$Script:NotepadPolicyKey; Name="NoRecentDocsHistory";  Value=1 },
+    @{ Path=$Script:NotepadPolicyKey; Name="NoRecentDocsMenu";     Value=1 }
+)
+function Scan_notepad_classic {
+    # Read every value (no early return) so the HKCU batch scan queues them all.
+    $allMatch = $true
+    foreach ($e in $Script:NotepadValues) {
+        $v = Get-RegValue $e.Path $e.Name
+        if ($null -eq $v -or "$v" -ne "$($e.Value)") { $allMatch = $false }
+    }
+    if ($allMatch) { return "applied" } else { return "not-applied" }
 }
-function Apply_install_notepad {
-    try {
-        Add-WindowsCapability -Online -Name "Microsoft.Windows.Notepad.System~~~~0.0.1.0" -ErrorAction Stop | Out-Null
-    } catch {
-        Write-Host "ERROR installing Notepad capability: $($_.Exception.Message)"
-        return "error"
+function Apply_notepad_classic {
+    $ok = $true
+    foreach ($e in $Script:NotepadValues) {
+        if (-not (Set-RegValue $e.Path $e.Name $e.Value)) { $ok = $false }
     }
-    $appsDir = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
-    if (-not (Test-Path $appsDir)) { New-Item -Path $appsDir -ItemType Directory -Force | Out-Null }
-    Remove-Item "$appsDir\notepad.exe" -Force -ErrorAction SilentlyContinue
-    try {
-        New-Item -ItemType SymbolicLink -Path "$appsDir\notepad.exe" -Target "$env:SystemRoot\System32\notepad.exe" -Force -ErrorAction Stop | Out-Null
-    } catch {
-        Write-Host "ERROR creating Notepad symlink: $($_.Exception.Message)"
-        return "error"
-    }
-    Write-Host "Legacy Notepad installed and symlinked into WindowsApps."
-    return "success"
+    Write-Host "Modern Notepad set to classic behavior (no tabs, no session restore); recent-document history disabled. Reopen Notepad to see the change."
+    if ($ok) { return "success" } else { return "error" }
 }
-function Revert_install_notepad {
-    $link = "$env:LOCALAPPDATA\Microsoft\WindowsApps\notepad.exe"
-    if (Test-Path $link) { Remove-Item $link -Force -ErrorAction SilentlyContinue }
-    try {
-        Remove-WindowsCapability -Online -Name "Microsoft.Windows.Notepad.System~~~~0.0.1.0" -ErrorAction Stop | Out-Null
-    } catch {
-        Write-Host "ERROR removing Notepad capability: $($_.Exception.Message)"
-        return "error"
+function Revert_notepad_classic {
+    $ok = $true
+    foreach ($e in $Script:NotepadValues) {
+        if (-not (Remove-RegValue $e.Path $e.Name)) { $ok = $false }
     }
-    Write-Host "Legacy Notepad capability removed."
-    return "success"
+    Write-Host "Notepad and recent-document settings restored to Windows defaults."
+    if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
@@ -1604,7 +1608,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="install_notepad";       name="Install Legacy Notepad";                  description="Installs the built-in Windows Notepad capability and symlinks it into WindowsApps"; group="Software"; win11Only=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Configures the modern Notepad to work like the old one (no tabs, no session restore, new window per file) and turns off recent-document history"; group="Software"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
