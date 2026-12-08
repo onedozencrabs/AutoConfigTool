@@ -408,10 +408,37 @@ try {
     }
 }
 
+# FAST HKCU READS: the signed-in user's hive is already loaded under
+# HKEY_USERS\<their SID>, and an elevated process can read it directly. So
+# HKCU reads go straight there -- no scheduled task, no extra process, no
+# waiting -- and only HKCU writes still go through the de-elevated batch
+# (so new keys keep the user as owner). If the SID or its hive can't be
+# found, reads fall back to the batched de-elevated path below.
+$Script:HkuRoot        = $null
+$Script:HkuRootChecked = $false
+function Get-InteractiveHkuRoot {
+    if ($Script:HkuRootChecked) { return $Script:HkuRoot }
+    $Script:HkuRootChecked = $true
+    try {
+        $sid = Get-InteractiveUserSid
+        if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) { $Script:HkuRoot = "Registry::HKEY_USERS\$sid" }
+    } catch {}
+    return $Script:HkuRoot
+}
+function Test-HkcuDirectRead {
+    return ($Script:IsElevated -and [bool](Get-InteractiveHkuRoot))
+}
+
 function Get-RegValue {
     param([string]$Path, [string]$Name)
 
     if ($Script:IsElevated -and (Test-IsHkcuPath $Path)) {
+        $hkuRoot = Get-InteractiveHkuRoot
+        if ($hkuRoot) {
+            $direct = $hkuRoot + ($Path -replace '^HKCU:', '')
+            try { return Get-ItemPropertyValue -Path $direct -Name $Name -ErrorAction Stop }
+            catch { return $null }
+        }
         $key = New-HkcuRequestKey -Op "GET" -Path $Path -Name $Name -Value "" -Type ""
 
         if ($Script:HkcuBatchMode -eq "scan-record") {
@@ -2643,6 +2670,7 @@ function Invoke-ScanAll {
     # keeps slow winget checks for App Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
+    $directHkcu = Test-HkcuDirectRead
 
     # Split tasks into two explicit groups instead of running everything
     # twice. Only the ~17 tasks tagged hasHkcu actually touch HKCU; running
@@ -2666,7 +2694,9 @@ function Invoke-ScanAll {
         $hasHkcu   = $task.PSObject.Properties["hasHkcu"]   -and $task.hasHkcu
         if ($win11Only -and -not $Script:Is_Win11) { $ScanResults[$task.id] = "n/a"; continue }
         if ($noScan) { $ScanResults[$task.id] = "not-applied"; continue }
-        if ($hasHkcu) { $hkcuTasks.Add($task) } else { $hklmTasks.Add($task) }
+        # With direct HKEY_USERS reads available, HKCU scans are as cheap as
+        # HKLM ones, so they skip the batch entirely.
+        if ($hasHkcu -and -not $directHkcu) { $hkcuTasks.Add($task) } else { $hklmTasks.Add($task) }
     }
 
     # Total count of tasks that will actually be scanned and reported below,
@@ -2913,7 +2943,9 @@ $btnApply.Add_Click({
 
     $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("`r`nVerifying state...`r`n")
     [System.Windows.Forms.Application]::DoEvents()
-    $counts = Invoke-ScanAll -OutputBox $txtOutput -Silent $true
+    # Re-check only the tabs that had changes, not every task
+    $changedTabs = @(@($toApply) + @($toRevert) | ForEach-Object { Get-TaskTab $_ } | Select-Object -Unique)
+    $counts = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs $changedTabs
     $verify = "Verified: $($counts.Applied) active, $($counts.Pending) inactive"
     if ($counts.Errors -gt 0) { $verify += ", $($counts.Errors) errors" }
     $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("$verify`r`n")
