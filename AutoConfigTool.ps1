@@ -2830,8 +2830,10 @@ $btnScan.Add_Click({
     $lblStatus.Text = "Scanning system state..."; $lblStatus.ForeColor = $clrWarn
     $txtOutput.SelectionColor = $clrSubtext
 
-    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $false
-    $summary = "Scan complete: $($counts.Applied) active, $($counts.Pending) inactive"
+    # Scan System re-checks only the tab that is showing
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $false -Tabs @($Script:ActiveTab)
+    $tabTitle = ($TabDefs | Where-Object { $_.Key -eq $Script:ActiveTab }).Title
+    $summary = "$tabTitle scan complete: $($counts.Applied) active, $($counts.Pending) inactive"
     if ($counts.Errors -gt 0) { $summary += ", $($counts.Errors) errors" }
     $lblStatus.Text = $summary; $lblStatus.ForeColor = $clrSuccess
     $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("`r`n$summary`r`n")
