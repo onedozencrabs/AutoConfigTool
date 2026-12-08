@@ -2018,6 +2018,8 @@ $TabDefs = @(
 $TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
 $TabButtons = @{}   # tabKey -> tab strip button
 $Script:ActiveTab = "config"
+$Script:ScannedTabs = @{}   # tabKey -> $true once that tab's tasks have been scanned
+$Script:ScanBusy    = $false
 
 function Get-TaskTab($Task) {
     if ($Task.PSObject.Properties["tab"] -and $Task.tab) { return $Task.tab }
@@ -2111,6 +2113,8 @@ function Select-TaskTab {
             $pnl.Visible = $false
         }
     }
+    # Tabs other than Configuration are scanned the first time they are opened
+    if ($Form -and $Form.Visible) { Invoke-TabScanIfNeeded }
 }
 
 # Refreshes a group checkbox from the current checked state of its item checkboxes.
@@ -2569,7 +2573,7 @@ foreach ($task in $Tasks) {
     $card.Controls.Add($lblDesc)
 
     $lblBadge = New-Object System.Windows.Forms.Label
-    $lblBadge.Text      = if ($noScan) { "Install only (no scan)" } else { "Scanning..." }
+    $lblBadge.Text      = if ($noScan) { "Install only (no scan)" } else { Get-ScanLabel "" }
     $lblBadge.Font      = $fontSmall
     $lblBadge.ForeColor = if ($noScan) { $clrSubtext } else { $clrUnknown }
     $lblBadge.Location  = New-Object System.Drawing.Point(40, 45)
@@ -2632,8 +2636,13 @@ Select-TaskTab -Tab $Script:ActiveTab
 # SHARED: full scan pass
 # =============================================================================
 function Invoke-ScanAll {
-    param([System.Windows.Forms.RichTextBox]$OutputBox, [bool]$Silent = $false)
+    param([System.Windows.Forms.RichTextBox]$OutputBox, [bool]$Silent = $false, [string[]]$Tabs)
     $counts = [PSCustomObject]@{ Applied = 0; Pending = 0; Errors = 0 }
+    # Only the listed tabs are scanned (default: every tab scanned so far plus
+    # the one showing). Unopened tabs wait until the user opens them, which
+    # keeps slow winget checks for App Install out of startup.
+    if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
+    foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
 
     # Split tasks into two explicit groups instead of running everything
     # twice. Only the ~17 tasks tagged hasHkcu actually touch HKCU; running
@@ -2651,6 +2660,7 @@ function Invoke-ScanAll {
     $hklmTasks = [System.Collections.Generic.List[PSCustomObject]]::new()
     $hkcuTasks = [System.Collections.Generic.List[PSCustomObject]]::new()
     foreach ($task in $Tasks) {
+        if ((Get-TaskTab $task) -notin $Tabs) { continue }
         $noScan    = $task.PSObject.Properties["noScan"]    -and $task.noScan
         $win11Only = $task.PSObject.Properties["win11Only"] -and $task.win11Only
         $hasHkcu   = $task.PSObject.Properties["hasHkcu"]   -and $task.hasHkcu
@@ -2736,6 +2746,32 @@ function Invoke-ScanAll {
     return [PSCustomObject]@{ Applied = $counts.Applied; Pending = $counts.Pending; Errors = $counts.Errors }
 }
 
+# Scans the showing tab the first time it is opened. If another scan or an
+# Apply is running, it waits; that work calls this again when it finishes.
+function Invoke-TabScanIfNeeded {
+    if ($Script:ScanBusy) { return }
+    $tab = $Script:ActiveTab
+    if ($Script:ScannedTabs[$tab]) { return }
+    $hasTasks = @($VisibleTasks | Where-Object { (Get-TaskTab $_) -eq $tab }).Count -gt 0
+    if (-not $hasTasks) { $Script:ScannedTabs[$tab] = $true; return }
+
+    $Script:ScanBusy = $true
+    $btnScan.Enabled = $false; $btnApply.Enabled = $false
+    $title = ($TabDefs | Where-Object { $_.Key -eq $tab }).Title
+    $txtOutput.SelectionColor = $clrSubtext
+    $txtOutput.AppendText("`r`nOpened $title tab, scanning it now...`r`n")
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @($tab)
+    $summary = "$title scan: $($counts.Applied) active, $($counts.Pending) inactive"
+    if ($counts.Errors -gt 0) { $summary += ", $($counts.Errors) errors" }
+    $lblStatus.Text = $summary; $lblStatus.ForeColor = $clrSuccess
+    $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("$summary`r`n")
+    $txtOutput.ScrollToCaret()
+    Write-Log $summary
+    $btnScan.Enabled = $true; $btnApply.Enabled = $true
+    $Script:ScanBusy = $false
+    Invoke-TabScanIfNeeded   # the user may have switched tabs while this ran
+}
+
 # =============================================================================
 # BUTTON EVENTS
 # =============================================================================
@@ -2757,11 +2793,12 @@ $btnOpenLog.Add_Click({
 })
 
 $btnScan.Add_Click({
+    if ($Script:ScanBusy) { return }
+    $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false; $btnScan.Text = "Scanning..."
     $txtOutput.Clear()
     $lblStatus.Text = "Scanning system state..."; $lblStatus.ForeColor = $clrWarn
     $txtOutput.SelectionColor = $clrSubtext
-    $txtOutput.AppendText("Scanning $($Tasks.Count) tasks...`r`n`r`n")
 
     $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $false
     $summary = "Scan complete: $($counts.Applied) active, $($counts.Pending) inactive"
@@ -2770,6 +2807,8 @@ $btnScan.Add_Click({
     $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("`r`n$summary`r`n")
     Write-Log $summary
     $btnScan.Enabled = $true; $btnApply.Enabled = $true; $btnScan.Text = "Scan System"
+    $Script:ScanBusy = $false
+    Invoke-TabScanIfNeeded
 })
 
 $btnApply.Add_Click({
@@ -2778,6 +2817,8 @@ $btnApply.Add_Click({
     $noChange = [System.Collections.Generic.List[string]]::new()
 
     foreach ($task in $Tasks) {
+        # Tabs that were never opened have no scan results; leave their tasks alone
+        if (-not $Script:ScannedTabs[(Get-TaskTab $task)]) { continue }
         $cbChecked  = $CheckBoxes[$task.id].Checked
         $scanResult = $ScanResults[$task.id]
         $noScan     = $task.PSObject.Properties["noScan"]    -and $task.noScan
@@ -2805,6 +2846,7 @@ $btnApply.Add_Click({
         return
     }
 
+    $Script:ScanBusy = $true
     $btnApply.Enabled = $false; $btnScan.Enabled = $false
     $btnApply.Text = "Working..."; $btnApply.BackColor = [System.Drawing.Color]::FromArgb(50,90,180)
     $txtOutput.Clear()
@@ -2879,6 +2921,8 @@ $btnApply.Add_Click({
 
     $btnApply.Enabled = $true; $btnScan.Enabled = $true
     $btnApply.Text = "Apply Changes"; $btnApply.BackColor = $clrAccent
+    $Script:ScanBusy = $false
+    Invoke-TabScanIfNeeded
 })
 
 # =============================================================================
@@ -2899,12 +2943,18 @@ $Form.Add_Shown({
     }
     $txtOutput.AppendText("`r`n")
 
-    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true
+    # Only the Configuration tab is scanned at startup; the other tabs scan when opened
+    $Script:ScanBusy = $true
+    $btnScan.Enabled = $false; $btnApply.Enabled = $false
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config")
+    $btnScan.Enabled = $true; $btnApply.Enabled = $true
+    $Script:ScanBusy = $false
     $summary = "Startup scan: $($counts.Applied) active, $($counts.Pending) inactive"
     if ($counts.Errors -gt 0) { $summary += ", $($counts.Errors) errors" }
     $lblStatus.Text = $summary; $lblStatus.ForeColor = $clrSuccess
     $txtOutput.SelectionColor = $clrSubtext
     $txtOutput.AppendText("$summary`r`nToggle checkboxes to make changes, then click Apply Changes.`r`n")
     Write-Log "$summary  [$osLabel]"
+    Invoke-TabScanIfNeeded   # in case another tab was opened during the startup scan
 })
 [void]$Form.ShowDialog()
