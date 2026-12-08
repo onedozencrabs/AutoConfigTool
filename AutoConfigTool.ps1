@@ -2004,8 +2004,26 @@ $fontGroup  = New-Object System.Drawing.Font("Segoe UI", 7.5, [System.Drawing.Fo
 # =============================================================================
 $CardControls  = @{}
 $ScanResults   = @{}
-$GroupControls = @{}   # groupName -> @{ Header=panel; Checkbox=cb; Arrow=lbl; Cards=list; Collapsed=bool }
-$TaskGroup     = @{}   # taskId   -> groupName
+$GroupControls = @{}   # groupKey -> @{ Header=panel; Checkbox=cb; Arrow=lbl; Cards=list; Collapsed=bool; Tab=tabKey; Name=groupName }
+$TaskGroupKey  = @{}   # taskId   -> groupKey ("<tabKey>|<groupName>", or "" when the task has no group)
+
+# Left-hand task tabs, in display order. A task picks its tab with an
+# optional tab="config|install|remove" property; without one, install_*
+# tasks go to App Install and everything else to Configuration.
+$TabDefs = @(
+    [PSCustomObject]@{ Key = "config";  Title = "Configuration"; Empty = "No configuration tasks." }
+    [PSCustomObject]@{ Key = "install"; Title = "App Install";   Empty = "No app install tasks." }
+    [PSCustomObject]@{ Key = "remove";  Title = "App Removal";   Empty = "No app removal tasks yet." }
+)
+$TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
+$TabButtons = @{}   # tabKey -> tab strip button
+$Script:ActiveTab = "config"
+
+function Get-TaskTab($Task) {
+    if ($Task.PSObject.Properties["tab"] -and $Task.tab) { return $Task.tab }
+    if ($Task.id -like "install_*") { return "install" }
+    return "config"
+}
 
 function Get-ScanColor([string]$r) {
     switch ($r) {
@@ -2043,14 +2061,20 @@ function Update-CardUI {
     if ($cc.Group) { Sync-GroupCheckboxFromItems -GroupName $cc.Group }
 }
 
-# Repositions every header and card after a collapse/expand
+# Repositions every header and card in one tab after a collapse/expand.
+# Only the tab that changed is laid out again; the other tabs are untouched.
 function Refresh-CardPositions {
-    $y = 4
-    $orderedGroups = $Tasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group } |
-                     ForEach-Object { $_.group } | Select-Object -Unique
-    foreach ($gn in $orderedGroups) {
-        $gc = $GroupControls[$gn]
-        if (-not $gc) { continue }
+    param([string]$Tab)
+    $pnl = $TabScroll[$Tab]
+    if (-not $pnl) { return }
+    $pnl.SuspendLayout()
+    # Positions are relative to the visible area, so start from the current scroll offset
+    $y = 4 + $pnl.AutoScrollPosition.Y
+    $orderedGroups = $Tasks | Where-Object { $TaskGroupKey[$_.id] } |
+                     ForEach-Object { $TaskGroupKey[$_.id] } | Select-Object -Unique
+    foreach ($gk in $orderedGroups) {
+        $gc = $GroupControls[$gk]
+        if (-not $gc -or $gc.Tab -ne $Tab) { continue }
         $gc.Header.Location = New-Object System.Drawing.Point(2, $y)
         $y += $gc.Header.Height + 2
         if (-not $gc.Collapsed) {
@@ -2063,7 +2087,30 @@ function Refresh-CardPositions {
             foreach ($c in $gc.Cards) { $c.Visible = $false }
         }
     }
-    $pnlScroll.AutoScrollMinSize = New-Object System.Drawing.Size(0, $y)
+    $pnl.AutoScrollMinSize = New-Object System.Drawing.Size(0, ($y - $pnl.AutoScrollPosition.Y))
+    $pnl.ResumeLayout()
+}
+
+# Shows one tab's task list and highlights its button in the tab strip
+function Select-TaskTab {
+    param([string]$Tab)
+    $Script:ActiveTab = $Tab
+    foreach ($td in $TabDefs) {
+        $btn = $TabButtons[$td.Key]
+        $pnl = $TabScroll[$td.Key]
+        if ($td.Key -eq $Tab) {
+            $btn.BackColor = $clrAccent
+            $btn.ForeColor = [System.Drawing.Color]::White
+            $btn.FlatAppearance.BorderColor = $clrAccent
+            $pnl.Visible = $true
+            $pnl.BringToFront()
+        } else {
+            $btn.BackColor = $clrCard
+            $btn.ForeColor = $clrSubtext
+            $btn.FlatAppearance.BorderColor = $clrBorder
+            $pnl.Visible = $false
+        }
+    }
 }
 
 # Refreshes a group checkbox from the current checked state of its item checkboxes.
@@ -2071,7 +2118,7 @@ function Sync-GroupCheckboxFromItems {
     param([string]$GroupName)
     $gc = $GroupControls[$GroupName]
     if (-not $gc) { return }
-    $taskIds = $VisibleTasks | Where-Object { $_.PSObject.Properties["group"] -and $_.group -eq $GroupName } |
+    $taskIds = $VisibleTasks | Where-Object { $TaskGroupKey[$_.id] -eq $GroupName } |
                ForEach-Object { $_.id }
     $checkedCount = 0
     $total = 0
@@ -2175,25 +2222,54 @@ $leftLayout.ColumnCount = 1
 $leftLayout.RowCount    = 3
 $leftLayout.BackColor   = $clrBg
 $leftLayout.Padding     = New-Object System.Windows.Forms.Padding(8, 6, 4, 6)
-$leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 22)))  | Out-Null
+$leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 32)))  | Out-Null
 $leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100))) | Out-Null
 $leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 38)))  | Out-Null
 $leftLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100))) | Out-Null
 $split.Panel1.Controls.Add($leftLayout)
 
-$lblTasksHdr = New-Object System.Windows.Forms.Label
-$lblTasksHdr.Text      = "TASKS  (checked = currently active)"
-$lblTasksHdr.Font      = $fontGroup
-$lblTasksHdr.ForeColor = $clrSubtext
-$lblTasksHdr.Dock      = "Fill"
-$lblTasksHdr.TextAlign = "BottomLeft"
-$leftLayout.Controls.Add($lblTasksHdr, 0, 0)
+# Tab strip (flat buttons, so it matches the dark theme; a stock TabControl can't be recolored)
+$pnlTabStrip = New-Object System.Windows.Forms.FlowLayoutPanel
+$pnlTabStrip.Dock          = "Fill"
+$pnlTabStrip.BackColor     = $clrBg
+$pnlTabStrip.FlowDirection = "LeftToRight"
+$pnlTabStrip.WrapContents  = $false
+$pnlTabStrip.Margin        = New-Object System.Windows.Forms.Padding(0)
+$pnlTabStrip.Padding       = New-Object System.Windows.Forms.Padding(0)
+$leftLayout.Controls.Add($pnlTabStrip, 0, 0)
 
-$pnlScroll = New-Object System.Windows.Forms.Panel
-$pnlScroll.Dock       = "Fill"
-$pnlScroll.AutoScroll = $true
-$pnlScroll.BackColor  = $clrBg
-$leftLayout.Controls.Add($pnlScroll, 0, 1)
+# Host for the per-tab scroll panels; only the selected tab's panel is visible,
+# so WinForms only lays out and paints that tab's cards.
+$pnlTabHost = New-Object System.Windows.Forms.Panel
+$pnlTabHost.Dock      = "Fill"
+$pnlTabHost.BackColor = $clrBg
+$pnlTabHost.Margin    = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+$leftLayout.Controls.Add($pnlTabHost, 0, 1)
+
+$dblBufferProp = [System.Windows.Forms.Control].GetProperty("DoubleBuffered",
+                    [System.Reflection.BindingFlags]"NonPublic,Instance")
+foreach ($td in $TabDefs) {
+    $btnTab = New-Object System.Windows.Forms.Button
+    $btnTab.Text      = $td.Title
+    $btnTab.Tag       = $td.Key
+    $btnTab.FlatStyle = "Flat"
+    $btnTab.Font      = $fontBold
+    $btnTab.Size      = New-Object System.Drawing.Size(118, 28)
+    $btnTab.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 4, 0)
+    $btnTab.Cursor    = "Hand"
+    $btnTab.Add_Click({ param($s, $e) Select-TaskTab -Tab $s.Tag })
+    $pnlTabStrip.Controls.Add($btnTab)
+    $TabButtons[$td.Key] = $btnTab
+
+    $pnlTab = New-Object System.Windows.Forms.Panel
+    $pnlTab.Dock       = "Fill"
+    $pnlTab.AutoScroll = $true
+    $pnlTab.BackColor  = $clrBg
+    # Left visible while cards are built so they get the real width; Select-TaskTab hides the others
+    $dblBufferProp.SetValue($pnlTab, $true, $null)   # less flicker while scrolling
+    $pnlTabHost.Controls.Add($pnlTab)
+    $TabScroll[$td.Key] = $pnlTab
+}
 
 $pnlToolbar = New-Object System.Windows.Forms.Panel
 $pnlToolbar.Dock      = "Fill"
@@ -2201,7 +2277,7 @@ $pnlToolbar.BackColor = $clrBg
 $leftLayout.Controls.Add($pnlToolbar, 0, 2)
 
 $btnSelectAll = New-Object System.Windows.Forms.Button
-$btnSelectAll.Text      = "Check All"
+$btnSelectAll.Text      = "Check Tab"
 $btnSelectAll.FlatStyle = "Flat"
 $btnSelectAll.FlatAppearance.BorderColor = $clrBorder
 $btnSelectAll.BackColor = $clrCard
@@ -2212,7 +2288,7 @@ $btnSelectAll.Location  = New-Object System.Drawing.Point(0, 5)
 $pnlToolbar.Controls.Add($btnSelectAll)
 
 $btnSelectNone = New-Object System.Windows.Forms.Button
-$btnSelectNone.Text      = "Uncheck All"
+$btnSelectNone.Text      = "Uncheck Tab"
 $btnSelectNone.FlatStyle = "Flat"
 $btnSelectNone.FlatAppearance.BorderColor = $clrBorder
 $btnSelectNone.BackColor = $clrCard
@@ -2306,8 +2382,8 @@ $pnlButtons.Controls.Add($btnOpenLog)
 # BUILD TASK CARDS  (with collapsible group headers + group checkboxes)
 # =============================================================================
 $CheckBoxes   = @{}
-$cardY        = 4
-$currentGroup = ""
+$TabCardY     = @{}   # tabKey -> next free Y position in that tab
+foreach ($td in $TabDefs) { $TabCardY[$td.Key] = 4; $TabScroll[$td.Key].SuspendLayout() }
 
 # Pre-compute which tasks are visible on this OS so group headers can be
 # suppressed when every task in a group is Win11-only and we're on Win10.
@@ -2322,16 +2398,18 @@ foreach ($task in $Tasks) {
     # ── Skip Win11-only tasks entirely on Windows 10 ──────────────────────────
     $win11Only = $task.PSObject.Properties["win11Only"] -and $task.win11Only
     if ($win11Only -and -not $Script:Is_Win11) { continue }
+    # ── Which tab this task lives on ──────────────────────────────────────────
+    $tabKey    = Get-TaskTab $task
+    $pnlScroll = $TabScroll[$tabKey]
+    if (-not $pnlScroll) { $tabKey = "config"; $pnlScroll = $TabScroll[$tabKey] }
+    $cardY     = $TabCardY[$tabKey]
     # ── Group header (collapsible) ────────────────────────────────────────────
-    $grp = if ($task.PSObject.Properties["group"]) { $task.group } else { "" }
-    if ($grp -and $grp -ne $currentGroup) {
-        $currentGroup = $grp
-
-        # Only render the header if this group has at least one visible task
-        $groupHasVisibleTask = ($VisibleTasks | Where-Object {
-            $_.PSObject.Properties["group"] -and $_.group -eq $grp
-        }).Count -gt 0
-        if (-not $groupHasVisibleTask) { continue }
+    # Groups are keyed per tab, so one group name (e.g. "Software") can appear
+    # on more than one tab without the two sharing a header or checkbox.
+    $grpName = if ($task.PSObject.Properties["group"]) { $task.group } else { "" }
+    $grp     = if ($grpName) { "$tabKey|$grpName" } else { "" }
+    $TaskGroupKey[$task.id] = $grp
+    if ($grp -and -not $GroupControls[$grp]) {
 
         # Register the group entry FIRST so item-cb handlers can reference it
         $GroupControls[$grp] = @{
@@ -2340,6 +2418,8 @@ foreach ($task in $Tasks) {
             Arrow     = $null
             Cards     = [System.Collections.Generic.List[System.Windows.Forms.Panel]]::new()
             Collapsed = $false
+            Tab       = $tabKey
+            Name      = $grpName
         }
 
         # Outer header panel
@@ -2378,7 +2458,7 @@ foreach ($task in $Tasks) {
 
         # Group name label
         $lblGrpName = New-Object System.Windows.Forms.Label
-        $lblGrpName.Text      = $grp.ToUpper()
+        $lblGrpName.Text      = $grpName.ToUpper()
         $lblGrpName.Font      = $fontGroup
         $lblGrpName.ForeColor = $clrAccent
         $lblGrpName.BackColor = [System.Drawing.Color]::Transparent
@@ -2397,8 +2477,7 @@ foreach ($task in $Tasks) {
             if ($s.Tag -eq "syncing") { return }
             $myGroup     = $s.Tag
             $wantChecked = ($s.CheckState -ne [System.Windows.Forms.CheckState]::Unchecked)
-            foreach ($tid in ($Tasks | Where-Object {
-                    $_.PSObject.Properties["group"] -and $_.group -eq $myGroup } |
+            foreach ($tid in ($Tasks | Where-Object { $TaskGroupKey[$_.id] -eq $myGroup } |
                     ForEach-Object { $_.id })) {
                 if ($CheckBoxes[$tid]) { $CheckBoxes[$tid].Checked = $wantChecked }
             }
@@ -2428,8 +2507,8 @@ foreach ($task in $Tasks) {
             $gc = $GroupControls[$myGroup]
             $gc.Collapsed = -not $gc.Collapsed
             $gc.Arrow.Text = if ($gc.Collapsed) { "[+]" } else { "[-]" }
-            Refresh-CardPositions
-            $pnlScroll.Refresh()
+            Refresh-CardPositions -Tab $gc.Tab
+            $TabScroll[$gc.Tab].Refresh()
         }
         $pnlGrpHdr.Add_Click($toggleCollapse)
         $lblArrow.Add_Click($toggleCollapse)
@@ -2529,7 +2608,25 @@ foreach ($task in $Tasks) {
     if ($grp -and $GroupControls[$grp]) { $GroupControls[$grp].Cards.Add($card) }
     $pnlScroll.Controls.Add($card)
     $cardY += 84
+    $TabCardY[$tabKey] = $cardY
 }
+
+# Placeholder text for tabs with no tasks (App Removal for now)
+foreach ($td in $TabDefs) {
+    $pnl = $TabScroll[$td.Key]
+    if ($pnl.Controls.Count -eq 0) {
+        $lblEmpty = New-Object System.Windows.Forms.Label
+        $lblEmpty.Text      = $td.Empty
+        $lblEmpty.Font      = $fontLabel
+        $lblEmpty.ForeColor = $clrSubtext
+        $lblEmpty.Dock      = "Fill"
+        $lblEmpty.TextAlign = "MiddleCenter"
+        $pnl.Controls.Add($lblEmpty)
+    }
+    $pnl.AutoScrollMinSize = New-Object System.Drawing.Size(0, $TabCardY[$td.Key])
+    $pnl.ResumeLayout()
+}
+Select-TaskTab -Tab $Script:ActiveTab
 
 # =============================================================================
 # SHARED: full scan pass
@@ -2642,22 +2739,17 @@ function Invoke-ScanAll {
 # =============================================================================
 # BUTTON EVENTS
 # =============================================================================
-$btnSelectAll.Add_Click({
-    foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $true }
-    foreach ($gn in $GroupControls.Keys) {
-        $gc = $GroupControls[$gn]; $gc.Checkbox.Tag = "updating"
-        $gc.Checkbox.CheckState = [System.Windows.Forms.CheckState]::Checked
-        $gc.Checkbox.Tag = $null
+# Check / Uncheck only affect the tab that is showing. Group checkboxes
+# follow automatically through each item checkbox's CheckedChanged handler.
+function Set-ActiveTabChecks {
+    param([bool]$Checked)
+    foreach ($task in $VisibleTasks) {
+        if ((Get-TaskTab $task) -ne $Script:ActiveTab) { continue }
+        if ($CheckBoxes[$task.id]) { $CheckBoxes[$task.id].Checked = $Checked }
     }
-})
-$btnSelectNone.Add_Click({
-    foreach ($cb in $CheckBoxes.Values) { $cb.Checked = $false }
-    foreach ($gn in $GroupControls.Keys) {
-        $gc = $GroupControls[$gn]; $gc.Checkbox.Tag = "updating"
-        $gc.Checkbox.CheckState = [System.Windows.Forms.CheckState]::Unchecked
-        $gc.Checkbox.Tag = $null
-    }
-})
+}
+$btnSelectAll.Add_Click({  Set-ActiveTabChecks -Checked $true  })
+$btnSelectNone.Add_Click({ Set-ActiveTabChecks -Checked $false })
 $btnClear.Add_Click({ $txtOutput.Clear() })
 $btnOpenLog.Add_Click({
     if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile }
