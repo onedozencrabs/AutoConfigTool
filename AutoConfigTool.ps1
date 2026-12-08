@@ -5,6 +5,25 @@
 #   1. Add Scan_{id}, Apply_{id}, and Revert_{id} functions below.
 #   2. Add an entry to Get-TaskList.
 #
+# NO POLICY KEYS (rule kept since the bug fix below):
+#   Tasks must change settings the same way the user could in Settings or
+#   the app itself. Writing Group Policy / MDM values (anything under
+#   SOFTWARE\Policies, or HKCU\...\CurrentVersion\Policies\Explorer) makes
+#   Windows show "Some of these settings are managed by your organization".
+#   Browser policies (uBlock, background mode, notifications) are the one
+#   deliberate exception.
+#
+# BUG FIX -- "managed by your organization" (December 2026):
+#   Earlier versions of this tool wrote Windows policy values for Telemetry,
+#   Widgets, Cross-Device Resume (taskbar search) and Notepad. Those tasks
+#   now use normal settings, and the LEGACY POLICY CLEANUP section removes
+#   the old values on every launch so machines set up with an older version
+#   get corrected just by running this one. KEEP THAT SECTION and its list
+#   even if a related task is later changed, renamed or deleted: the cleanup
+#   is for machines that ran old versions, not for the current tasks. If a
+#   task ever stops writing some other value, add the old value to that list
+#   too instead of just deleting the code that wrote it.
+#
 # CHECKBOX MEANING (set automatically by startup scan):
 #   Checked   = setting IS currently active / software IS installed
 #   Unchecked = setting is NOT active / software NOT installed
@@ -1838,14 +1857,33 @@ function Revert_start_list_view {
 }
 
 # =============================================================================
-# LEGACY POLICY CLEANUP
-# Earlier versions of this tool wrote Windows Group Policy values, which make
-# Settings show "Some of these settings are managed by your organization".
-# The tasks no longer use them. At every launch this removes the exact values
-# those versions wrote (only when the value still holds what the tool wrote,
-# so anything set by a real administrator is left alone), then deletes policy
-# keys the tool created if they are now empty. Browser policies are kept on
-# purpose and are not touched here.
+# LEGACY POLICY CLEANUP  --  PERMANENT, DO NOT REMOVE
+# Bug fix for older versions of this tool, which wrote Windows Group Policy
+# values that make Settings show "Some of these settings are managed by your
+# organization". At every launch this removes the exact values those versions
+# wrote (only when the value still holds what the tool wrote, so anything set
+# by a real administrator is left alone), then deletes policy keys the tool
+# created if they are now empty. Browser policies are kept on purpose and are
+# not touched here.
+#
+# This section is independent of the current tasks. Keep every entry even if
+# the task it names is changed, renamed or removed: a PC set up years ago
+# with an old version still needs the cleanup. Only ever ADD entries here.
+#
+# What older versions wrote, and what replaced it (fixed December 2026):
+#   Disable Telemetry   SOFTWARE\Policies\Microsoft\Windows\DataCollection
+#                       AllowTelemetry 0 (apply) / 3 (revert)
+#                       -> now the Settings app's own diagnostic data value
+#   Disable Widgets     SOFTWARE\Policies\Microsoft\Dsh
+#                       AllowNewsAndInterests 0 (apply) / 1 (revert)
+#                       -> now removes the Widgets app instead
+#   Disable Resume      SOFTWARE\Policies\Microsoft\Windows\Windows Search
+#                       SearchOnTaskbarMode 0 (apply) / 3 (revert)
+#                       -> dropped; "Hide Taskbar Search" uses the user setting
+#   Notepad Classic     SOFTWARE\Policies\WindowsNotepad DisableAIFeatures 1
+#                       HKCU ...\CurrentVersion\Policies\Explorer
+#                       NoRecentDocsHistory 1, NoRecentDocsMenu 1
+#                       -> dropped; Notepad's own settings cover it
 # =============================================================================
 $Script:LegacyPolicyValues = @(
     @{ Hive="Machine"; Sub="SOFTWARE\Policies\Microsoft\Windows\DataCollection";      Name="AllowTelemetry";        Values=@(0,3); Task="Disable Telemetry & DiagTrack" },
