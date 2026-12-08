@@ -976,17 +976,17 @@ function Test-AppInstalled {
     return [bool](Find-InstalledApp $PackageId)
 }
 
-# ── Wait for other installers to finish ───────────────────────────────────────
+# ── Warn when another installer is busy ───────────────────────────────────────
 # Windows only runs one MSI install at a time, and Windows Update / servicing
 # (TiWorker) holds the same locks. If winget starts while one of those is
-# busy, the install fails (1618 / -1978334974 "another installation is in
-# progress") or the installer hangs. Before every install/uninstall this waits
-# until all of these are quiet for two checks in a row:
+# busy, the install can fail (1618 / -1978334974 "another installation is in
+# progress"). Before each install/uninstall this checks once (about a
+# second, no waiting) and prints a warning naming what is busy:
 #   - the Windows Installer "Global\_MSIExecute" mutex (held during any MSI install)
 #   - Windows Update's installer (Microsoft.Update.Installer IsBusy)
 #   - wusa.exe (standalone update packages) and other winget installs
 #   - TiWorker.exe actively using CPU (Windows servicing/feature installs)
-# After $TimeoutMinutes it carries on anyway and lets the retry logic handle it.
+# The install then goes ahead; if it fails as busy it is retried once.
 function Get-InstallerBusyReason {
     # Windows Installer
     $m = $null
@@ -1028,53 +1028,16 @@ function Get-InstallerBusyReason {
     return $null
 }
 
-function Wait-InstallerIdle {
-    param(
-        [System.Windows.Forms.RichTextBox]$OutputBox,
-        [int]$TimeoutMinutes = 20
-    )
-    function Emit {
-        param([string]$Line, [System.Drawing.Color]$Color)
-        if ($OutputBox) {
-            $OutputBox.SelectionColor = $Color
-            $OutputBox.AppendText($Line + "`r`n")
-            $OutputBox.ScrollToCaret()
-            [System.Windows.Forms.Application]::DoEvents()
-        }
+function Show-InstallerBusyWarning {
+    param([System.Windows.Forms.RichTextBox]$OutputBox)
+    $reason = Get-InstallerBusyReason
+    if (-not $reason) { return $false }
+    if ($OutputBox) {
+        $OutputBox.SelectionColor = [System.Drawing.Color]::Gold
+        $OutputBox.AppendText("WARNING: $reason right now. The install may fail; if it does, run it again once that finishes.`r`n")
+        $OutputBox.ScrollToCaret()
+        [System.Windows.Forms.Application]::DoEvents()
     }
-
-    $start     = Get-Date
-    $deadline  = $start.AddMinutes($TimeoutMinutes)
-    $quiet     = 0
-    $lastShown = $null
-    $nextNote  = $start
-    while ($true) {
-        $reason = Get-InstallerBusyReason
-        if (-not $reason) {
-            $quiet++
-            if ($quiet -ge 2) { break }
-        } else {
-            $quiet = 0
-            $now = Get-Date
-            if ($reason -ne $lastShown -or $now -ge $nextNote) {
-                $mins = [int]($now - $start).TotalMinutes
-                Emit "Waiting: $reason (waited $mins min, max $TimeoutMinutes)..." ([System.Drawing.Color]::Gold)
-                $lastShown = $reason
-                $nextNote  = $now.AddMinutes(1)
-            }
-            if ($now -ge $deadline) {
-                Emit "Still busy after $TimeoutMinutes min -- trying anyway." ([System.Drawing.Color]::Gold)
-                return $false
-            }
-        }
-        # Sleep in small slices so the window stays responsive.
-        $until = (Get-Date).AddSeconds($(if ($quiet -gt 0) { 3 } else { 5 }))
-        while ((Get-Date) -lt $until) {
-            Start-Sleep -Milliseconds 250
-            [System.Windows.Forms.Application]::DoEvents()
-        }
-    }
-    if ($lastShown) { Emit "Other installs finished -- continuing." ([System.Drawing.Color]::FromArgb(80,200,130)) }
     return $true
 }
 
@@ -1204,7 +1167,7 @@ function Invoke-WingetAction {
     #   -1978334975 / -1978334959 the app is running / in use by another app
     #   -1978334973 a file is in use
     $busyCodes = @(-1978334974, 1618, -1978334975, -1978334973, -1978334959)
-    $maxBusyRetries = 3
+    $maxBusyRetries = 1
 
     # winget's exit code is not the last word: Chrome/Acrobat installers often
     # fail when the app is already there (or exit oddly while the app was in
@@ -1228,11 +1191,11 @@ function Invoke-WingetAction {
     $asUser = $false
     function Invoke-Attempt {
         param([string[]]$WingetArgs)
-        Wait-InstallerIdle -OutputBox $OutputBox | Out-Null
         if ($asUser) { return Run-Winget-AsUser $WingetArgs }
         return Run-Winget $WingetArgs
     }
 
+    Show-InstallerBusyWarning -OutputBox $OutputBox | Out-Null
     $exitCode = Invoke-Attempt $argList
     if (Test-Done $exitCode) { return "success" }
 
@@ -1246,12 +1209,11 @@ function Invoke-WingetAction {
     }
 
     # Busy: another installer / Windows Update grabbed the lock, or a file was
-    # in use. Wait for things to go quiet, back off a bit longer each time,
-    # and try again.
+    # in use. Short pause, then one more try.
     $attempt = 0
     while ($exitCode -in $busyCodes -and $attempt -lt $maxBusyRetries) {
         $attempt++
-        $pause = 30 * $attempt
+        $pause = 15
         Emit "Another install or update was in the way (code $exitCode). Waiting $pause s, then retry $attempt of $maxBusyRetries..." ([System.Drawing.Color]::Gold)
         $until = (Get-Date).AddSeconds($pause)
         while ((Get-Date) -lt $until) {
