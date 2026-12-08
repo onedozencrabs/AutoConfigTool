@@ -824,6 +824,260 @@ function Test-WingetPackage {
     } catch { return $false }
 }
 
+# ── Deep "is it installed?" detection ─────────────────────────────────────────
+# `winget list` misses many real installs: Chrome installed by an OEM image or
+# by Google's own installer, Acrobat installed as the unified "Adobe Acrobat"
+# app, per-user installs of another account, or a broken winget source cache.
+# Winget then tries to install again, which fails (hash mismatch -1978335215,
+# "another version is installed", etc.). So each app is checked the way
+# Windows itself knows about it, cheapest first:
+#   1. Known .exe locations (machine-wide and the signed-in user's profile)
+#   2. App Paths registration (HKLM\...\App Paths\<exe>)
+#   3. Uninstall entries (Programs and Features) in HKLM 64/32-bit and the
+#      signed-in user's own hive, matched by DisplayName
+#   4. winget list --id <id> --exact (last, because it is slow)
+# Names are regexes matched against DisplayName. Keep them tight so add-ons
+# such as "Zoom Outlook Plugin" don't count as the app itself.
+$Script:AppDetection = @{
+    "Google.Chrome" = @{
+        Exes  = @("%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+                  "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+                  "%UserProfile%\AppData\Local\Google\Chrome\Application\chrome.exe")
+        AppPaths = @("chrome.exe")
+        Names = @('^Google Chrome$')
+    }
+    "Adobe.Acrobat.Reader.64-bit" = @{
+        # Reader installs today as the unified "Adobe Acrobat (64-bit)" app,
+        # which also covers Acrobat Pro/Standard. Any of them opens PDFs, and
+        # installing Reader on top of them fails.
+        Exes  = @("%ProgramFiles%\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+                  "%ProgramFiles(x86)%\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+                  "%ProgramFiles%\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+                  "%ProgramFiles(x86)%\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+                  "%ProgramFiles(x86)%\Adobe\Acrobat Reader\Reader\AcroRd32.exe")
+        AppPaths = @("Acrobat.exe", "AcroRd32.exe")
+        Names = @('^Adobe Acrobat( Reader)?( DC)?( MUI)?( \((32|64)-bit\))?$', '^Adobe Acrobat Reader( DC)? - ')
+    }
+    "VideoLAN.VLC" = @{
+        Exes  = @("%ProgramFiles%\VideoLAN\VLC\vlc.exe", "%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe")
+        AppPaths = @("vlc.exe")
+        Names = @('^VLC media player')
+    }
+    "7zip.7zip" = @{
+        Exes  = @("%ProgramFiles%\7-Zip\7z.exe", "%ProgramFiles(x86)%\7-Zip\7z.exe")
+        AppPaths = @("7zFM.exe")
+        Names = @('^7-Zip( \d|$)')
+    }
+    "Zoom.Zoom" = @{
+        Exes  = @("%ProgramFiles%\Zoom\bin\Zoom.exe", "%ProgramFiles(x86)%\Zoom\bin\Zoom.exe",
+                  "%UserProfile%\AppData\Roaming\Zoom\bin\Zoom.exe")
+        AppPaths = @()
+        Names = @('^Zoom( Workplace)?\s*(\(\s*(32|64)-?bit\s*\))?$')
+    }
+    "Microsoft.Office" = @{
+        # Click-to-Run Office (Microsoft 365 / Office 2016-2024). DisplayName
+        # matching is skipped on purpose: lots of unrelated "Microsoft Office
+        # ..." components exist. Word being present is the reliable signal.
+        Exes  = @("%ProgramFiles%\Microsoft Office\root\Office16\WINWORD.EXE",
+                  "%ProgramFiles(x86)%\Microsoft Office\root\Office16\WINWORD.EXE")
+        AppPaths = @("Winword.exe")
+        Names = @()
+    }
+}
+
+# Profile folder of the signed-in user (not the elevated admin account).
+function Get-InteractiveProfilePath {
+    try {
+        $sid = Get-InteractiveUserSid
+        if ($sid) {
+            $p = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath
+            if ($p) { return [Environment]::ExpandEnvironmentVariables($p) }
+        }
+    } catch {}
+    return $env:USERPROFILE
+}
+
+function Expand-AppPath {
+    param([string]$Path)
+    $pf86 = ${env:ProgramFiles(x86)}
+    if (-not $pf86) { $pf86 = $env:ProgramFiles }
+    # %ProgramFiles% from a 32-bit host would point at x86; use the real one.
+    $pf64 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $p = $Path.Replace("%ProgramFiles(x86)%", $pf86)
+    $p = $p.Replace("%ProgramFiles%", $pf64)
+    if ($p -like "*%UserProfile%*") { $p = $p.Replace("%UserProfile%", (Get-InteractiveProfilePath)) }
+    return $p
+}
+
+# Returns $null when not found, otherwise a short description of where the
+# app was found (used in the output so the user can see why it was skipped).
+function Find-InstalledApp {
+    param([string]$PackageId, [switch]$SkipWinget)
+
+    $spec = $Script:AppDetection[$PackageId]
+    if ($spec) {
+        # 1. Known executables
+        foreach ($raw in $spec.Exes) {
+            $p = Expand-AppPath $raw
+            if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return "file $p" }
+        }
+
+        # 2. App Paths registration (both registry views)
+        foreach ($exe in $spec.AppPaths) {
+            foreach ($root in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                                "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths")) {
+                try {
+                    $v = (Get-ItemProperty -LiteralPath "$root\$exe" -ErrorAction Stop).'(default)'
+                    if ($v) {
+                        $v = [Environment]::ExpandEnvironmentVariables($v.Trim('"'))
+                        if (Test-Path -LiteralPath $v -PathType Leaf) { return "App Paths $v" }
+                    }
+                } catch {}
+            }
+        }
+
+        # 3. Programs and Features entries
+        if ($spec.Names.Count -gt 0) {
+            $roots = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                       "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+            $hku = Get-InteractiveHkuRoot
+            if ($hku) { $roots += "$hku\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+            else      { $roots += "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+            foreach ($root in $roots) {
+                $entries = Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue
+                foreach ($e in $entries) {
+                    $props = Get-ItemProperty -LiteralPath $e.PSPath -ErrorAction SilentlyContinue
+                    $dn = $props.DisplayName
+                    if (-not $dn) { continue }
+                    foreach ($rx in $spec.Names) {
+                        if ($dn -notmatch $rx) { continue }
+                        # Ignore stale entries whose install folder is gone
+                        # (left behind by a broken uninstall).
+                        $loc = $props.InstallLocation
+                        if ($loc) {
+                            $loc = [Environment]::ExpandEnvironmentVariables($loc.Trim().Trim('"'))
+                            if (-not (Test-Path -LiteralPath $loc)) { continue }
+                        }
+                        $ver = if ($props.DisplayVersion) { " $($props.DisplayVersion)" } else { "" }
+                        return "Programs and Features: $dn$ver"
+                    }
+                }
+            }
+        }
+    }
+
+    # 4. winget's own view (slow; skipped right after an install attempt)
+    if (-not $SkipWinget -and (Test-WingetPackage $PackageId)) { return "winget list" }
+    return $null
+}
+
+function Test-AppInstalled {
+    param([string]$PackageId)
+    return [bool](Find-InstalledApp $PackageId)
+}
+
+# ── Wait for other installers to finish ───────────────────────────────────────
+# Windows only runs one MSI install at a time, and Windows Update / servicing
+# (TiWorker) holds the same locks. If winget starts while one of those is
+# busy, the install fails (1618 / -1978334974 "another installation is in
+# progress") or the installer hangs. Before every install/uninstall this waits
+# until all of these are quiet for two checks in a row:
+#   - the Windows Installer "Global\_MSIExecute" mutex (held during any MSI install)
+#   - Windows Update's installer (Microsoft.Update.Installer IsBusy)
+#   - wusa.exe (standalone update packages) and other winget installs
+#   - TiWorker.exe actively using CPU (Windows servicing/feature installs)
+# After $TimeoutMinutes it carries on anyway and lets the retry logic handle it.
+function Get-InstallerBusyReason {
+    # Windows Installer
+    $m = $null
+    try {
+        if ([System.Threading.Mutex]::TryOpenExisting("Global\_MSIExecute", [ref]$m)) {
+            $m.Dispose(); return "another Windows Installer (MSI) install"
+        }
+    } catch {
+        # The mutex exists but we may not open it: that still means busy.
+        $ex = $_.Exception
+        while ($ex) {
+            if ($ex -is [System.UnauthorizedAccessException]) { return "another Windows Installer (MSI) install" }
+            $ex = $ex.InnerException
+        }
+    }
+
+    # Windows Update
+    try {
+        $wu = New-Object -ComObject Microsoft.Update.Installer -ErrorAction Stop
+        if ($wu.IsBusy) { return "Windows Update installing updates" }
+    } catch {}
+
+    # Standalone update packages / other package-manager installs
+    $others = Get-Process -Name "wusa","winget","AppInstallerCLI" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Id -ne $PID }
+    if ($others) { return "$(($others | Select-Object -First 1).ProcessName).exe running" }
+
+    # Servicing worker: only counts when it is actually working.
+    $ti = Get-Process -Name "TiWorker" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($ti) {
+        try {
+            $t0 = $ti.TotalProcessorTime.TotalMilliseconds
+            Start-Sleep -Milliseconds 1000
+            $ti.Refresh()
+            $t1 = $ti.TotalProcessorTime.TotalMilliseconds
+            if (($t1 - $t0) -gt 50) { return "Windows servicing (TiWorker) installing components" }
+        } catch {}
+    }
+    return $null
+}
+
+function Wait-InstallerIdle {
+    param(
+        [System.Windows.Forms.RichTextBox]$OutputBox,
+        [int]$TimeoutMinutes = 20
+    )
+    function Emit {
+        param([string]$Line, [System.Drawing.Color]$Color)
+        if ($OutputBox) {
+            $OutputBox.SelectionColor = $Color
+            $OutputBox.AppendText($Line + "`r`n")
+            $OutputBox.ScrollToCaret()
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    }
+
+    $start     = Get-Date
+    $deadline  = $start.AddMinutes($TimeoutMinutes)
+    $quiet     = 0
+    $lastShown = $null
+    $nextNote  = $start
+    while ($true) {
+        $reason = Get-InstallerBusyReason
+        if (-not $reason) {
+            $quiet++
+            if ($quiet -ge 2) { break }
+        } else {
+            $quiet = 0
+            $now = Get-Date
+            if ($reason -ne $lastShown -or $now -ge $nextNote) {
+                $mins = [int]($now - $start).TotalMinutes
+                Emit "Waiting: $reason (waited $mins min, max $TimeoutMinutes)..." ([System.Drawing.Color]::Gold)
+                $lastShown = $reason
+                $nextNote  = $now.AddMinutes(1)
+            }
+            if ($now -ge $deadline) {
+                Emit "Still busy after $TimeoutMinutes min -- trying anyway." ([System.Drawing.Color]::Gold)
+                return $false
+            }
+        }
+        # Sleep in small slices so the window stays responsive.
+        $until = (Get-Date).AddSeconds($(if ($quiet -gt 0) { 3 } else { 5 }))
+        while ((Get-Date) -lt $until) {
+            Start-Sleep -Milliseconds 250
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    }
+    if ($lastShown) { Emit "Other installs finished -- continuing." ([System.Drawing.Color]::FromArgb(80,200,130)) }
+    return $true
+}
+
 function Invoke-WingetAction {
     param(
         [string]$Action,
@@ -931,44 +1185,121 @@ function Invoke-WingetAction {
         }
     }
 
-    $argList  = @($Action, "--id", $PackageId, "--exact") + $ExtraArgs + @("--accept-source-agreements")
-    $exitCode = Run-Winget $argList
+    $isInstall = ($Action -eq "install")
+    $argList   = @($Action, "--id", $PackageId, "--exact") + $ExtraArgs + @("--accept-source-agreements")
 
-    # Success: 0 = done, -1978335189 = already installed
-    if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+    # Exit codes that mean the job is done.
+    #   0           success
+    #   -1978335189 no applicable update (already current)
+    # Install only:
+    #   -1978335135 package already installed
+    #   -1978334963 another version is already installed
+    #   -1978334962 a newer version is already installed
+    $doneCodes = @(0, -1978335189)
+    if ($isInstall) { $doneCodes += @(-1978335135, -1978334963, -1978334962) }
 
-    # Exit 1603 (winget code -1978335226): installer rejected the elevated context.
-    # Automatically retry de-elevated via Task Scheduler running as the interactive user.
-    if ($exitCode -eq -1978335226) {
-        $exitCode = Run-Winget-AsUser $argList
-        if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
-        Emit "ERROR: De-elevated install also failed with exit code $exitCode" ([System.Drawing.Color]::Salmon)
-        return "error"
+    # Exit codes that mean "something else is busy, try again later".
+    #   -1978334974 another installation is in progress
+    #   1618        MSI: another installation is in progress (raw installer code)
+    #   -1978334975 / -1978334959 the app is running / in use by another app
+    #   -1978334973 a file is in use
+    $busyCodes = @(-1978334974, 1618, -1978334975, -1978334973, -1978334959)
+    $maxBusyRetries = 3
+
+    # winget's exit code is not the last word: Chrome/Acrobat installers often
+    # fail when the app is already there (or exit oddly while the app was in
+    # fact installed). Look at the machine itself before calling it a failure.
+    function Test-Done {
+        param([int]$Code)
+        if ($Code -in $doneCodes) { return $true }
+        if (-not $Script:AppDetection.ContainsKey($PackageId)) { return $false }
+        $where = Find-InstalledApp $PackageId -SkipWinget
+        if ($isInstall -and $where) {
+            Emit "winget reported $Code, but $DisplayName is installed ($where) -- counting it as done." ([System.Drawing.Color]::FromArgb(80,200,130))
+            return $true
+        }
+        if (-not $isInstall -and -not $where) {
+            Emit "winget reported $Code, but $DisplayName is no longer installed -- counting it as done." ([System.Drawing.Color]::FromArgb(80,200,130))
+            return $true
+        }
+        return $false
     }
 
-    # Retriable: stale/missing source cache or hash mismatch
-    $retriableCodes = @(-1978335212, -1978334974, -1978335140)
-    if ($exitCode -in $retriableCodes) {
+    $asUser = $false
+    function Invoke-Attempt {
+        param([string[]]$WingetArgs)
+        Wait-InstallerIdle -OutputBox $OutputBox | Out-Null
+        if ($asUser) { return Run-Winget-AsUser $WingetArgs }
+        return Run-Winget $WingetArgs
+    }
+
+    $exitCode = Invoke-Attempt $argList
+    if (Test-Done $exitCode) { return "success" }
+
+    # -1978335226 (ShellExecute install failed; the installer returned 1603):
+    # installer rejected the elevated context. Retry de-elevated via Task
+    # Scheduler as the interactive user, and keep using that for any retries.
+    if ($exitCode -eq -1978335226) {
+        $asUser   = $true
+        $exitCode = Invoke-Attempt $argList
+        if (Test-Done $exitCode) { return "success" }
+    }
+
+    # Busy: another installer / Windows Update grabbed the lock, or a file was
+    # in use. Wait for things to go quiet, back off a bit longer each time,
+    # and try again.
+    $attempt = 0
+    while ($exitCode -in $busyCodes -and $attempt -lt $maxBusyRetries) {
+        $attempt++
+        $pause = 30 * $attempt
+        Emit "Another install or update was in the way (code $exitCode). Waiting $pause s, then retry $attempt of $maxBusyRetries..." ([System.Drawing.Color]::Gold)
+        $until = (Get-Date).AddSeconds($pause)
+        while ((Get-Date) -lt $until) {
+            Start-Sleep -Milliseconds 250
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $exitCode = Invoke-Attempt $argList
+        if (Test-Done $exitCode) { return "success" }
+    }
+
+    # Hash mismatch (-1978335215): the vendor replaced the download (Chrome
+    # and Acrobat use "always latest" links) before the winget catalog caught
+    # up. Refresh the catalog and try once more; the catalog is usually
+    # updated within a day. --ignore-security-hash is deliberately NOT used.
+    if ($exitCode -eq -1978335215) {
+        Emit "The $DisplayName download no longer matches winget's catalog (the vendor released a new version). Refreshing the catalog and retrying..." ([System.Drawing.Color]::Gold)
+        Run-Winget @("source","update") | Out-Null
+        $exitCode = Invoke-Attempt $argList
+        if (Test-Done $exitCode) { return "success" }
+        if ($exitCode -eq -1978335215) {
+            Emit "ERROR: winget's catalog has not caught up with the new $DisplayName release yet." ([System.Drawing.Color]::Salmon)
+            Emit "  Try again later (usually within a day), or install $DisplayName from the vendor's website." ([System.Drawing.Color]::Salmon)
+            return "error"
+        }
+    }
+
+    # Stale or broken source cache: reset sources and retry once.
+    #   -1978335212 no packages found
+    #   -1978335140 failed to extract archive
+    $sourceCodes = @(-1978335212, -1978335140)
+    if ($exitCode -in $sourceCodes) {
         $reason = switch ($exitCode) {
-            -1978335212 { "sources not initialised" }
-            -1978334974 { "installer hash mismatch (stale cache)" }
-            -1978335140 { "source update required" }
-            default     { "retriable error $exitCode" }
+            -1978335212 { "could not find the package (source cache may be stale)" }
+            -1978335140 { "failed to extract the download" }
         }
         Emit "winget $reason -- resetting sources and retrying..." ([System.Drawing.Color]::Gold)
         Run-Winget @("source","reset","--force") | Out-Null
         Run-Winget @("source","update")          | Out-Null
-
-        $retryArgs = $argList
-        if ($exitCode -eq -1978334974) { $retryArgs += "--ignore-security-hash" }
-
-        Emit "Retrying: winget $($retryArgs -join ' ')" ([System.Drawing.Color]::Gold)
-        $exitCode = Run-Winget $retryArgs
-        if ($exitCode -eq 0 -or $exitCode -eq -1978335189) { return "success" }
+        $exitCode = Invoke-Attempt $argList
+        if (Test-Done $exitCode) { return "success" }
     }
 
     Emit "ERROR: winget exited with code $exitCode" ([System.Drawing.Color]::Salmon)
-    Emit "  Tip: try  winget $($argList -join ' ')  in a non-elevated PowerShell window." ([System.Drawing.Color]::Salmon)
+    if ($exitCode -in $busyCodes) {
+        Emit "  Another install or Windows Update kept the installer busy. Let updates finish (or restart) and run this task again." ([System.Drawing.Color]::Salmon)
+    } else {
+        Emit "  Tip: try  winget $($argList -join ' ')  in a non-elevated PowerShell window." ([System.Drawing.Color]::Salmon)
+    }
     return "error"
 }
 
@@ -982,6 +1313,13 @@ function Install-WingetPackage {
         [System.Windows.Forms.Label]$StatusLabel
     )
     Write-Host "Installing $DisplayName..."
+    # Skip the whole winget run when the app is already on this PC, however it
+    # got there (see Find-InstalledApp).
+    $where = Find-InstalledApp $PackageId
+    if ($where) {
+        "$DisplayName is already installed ($where) -- skipping install."
+        return "success"
+    }
     return Invoke-WingetAction "install" $PackageId $DisplayName (@("--silent","--accept-package-agreements") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
@@ -994,6 +1332,10 @@ function Uninstall-WingetPackage {
         [System.Windows.Forms.Label]$StatusLabel
     )
     Write-Host "Uninstalling $DisplayName..."
+    if (-not (Find-InstalledApp $PackageId)) {
+        "$DisplayName is not installed -- nothing to remove."
+        return "success"
+    }
     return Invoke-WingetAction "uninstall" $PackageId $DisplayName (@("--silent") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
@@ -1003,35 +1345,35 @@ function Uninstall-WingetPackage {
 
 # ── Install Google Chrome ─────────────────────────────────────────────────────
 function Scan_install_chrome {
-    if (Test-WingetPackage "Google.Chrome") { return "applied" } else { return "not-applied" }
+    if (Test-AppInstalled "Google.Chrome") { return "applied" } else { return "not-applied" }
 }
 function Apply_install_chrome  { return Install-WingetPackage "Google.Chrome" "Google Chrome" -OutputBox $txtOutput }
 function Revert_install_chrome { return Uninstall-WingetPackage "Google.Chrome" "Google Chrome" -OutputBox $txtOutput }
 
 # ── Install Adobe Acrobat Reader ──────────────────────────────────────────────
 function Scan_install_acrobat {
-    if (Test-WingetPackage "Adobe.Acrobat.Reader.64-bit") { return "applied" } else { return "not-applied" }
+    if (Test-AppInstalled "Adobe.Acrobat.Reader.64-bit") { return "applied" } else { return "not-applied" }
 }
 function Apply_install_acrobat  { return Install-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" -OutputBox $txtOutput }
 function Revert_install_acrobat { return Uninstall-WingetPackage "Adobe.Acrobat.Reader.64-bit" "Adobe Acrobat Reader" -OutputBox $txtOutput }
 
 # ── Install VLC ───────────────────────────────────────────────────────────────
 function Scan_install_vlc {
-    if (Test-WingetPackage "VideoLAN.VLC") { return "applied" } else { return "not-applied" }
+    if (Test-AppInstalled "VideoLAN.VLC") { return "applied" } else { return "not-applied" }
 }
 function Apply_install_vlc  { return Install-WingetPackage "VideoLAN.VLC" "VLC Media Player" -OutputBox $txtOutput }
 function Revert_install_vlc { return Uninstall-WingetPackage "VideoLAN.VLC" "VLC Media Player" -OutputBox $txtOutput }
 
 # ── Install 7-Zip ─────────────────────────────────────────────────────────────
 function Scan_install_7zip {
-    if (Test-WingetPackage "7zip.7zip") { return "applied" } else { return "not-applied" }
+    if (Test-AppInstalled "7zip.7zip") { return "applied" } else { return "not-applied" }
 }
 function Apply_install_7zip  { return Install-WingetPackage "7zip.7zip" "7-Zip" -OutputBox $txtOutput }
 function Revert_install_7zip { return Uninstall-WingetPackage "7zip.7zip" "7-Zip" -OutputBox $txtOutput }
 
 # ── Install Zoom ──────────────────────────────────────────────────────────────
 function Scan_install_zoom {
-    if (Test-WingetPackage "Zoom.Zoom") { return "applied" } else { return "not-applied" }
+    if (Test-AppInstalled "Zoom.Zoom") { return "applied" } else { return "not-applied" }
 }
 function Apply_install_zoom  { return Install-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
 function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom" -OutputBox $txtOutput }
