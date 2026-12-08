@@ -1167,7 +1167,6 @@ function Invoke-WingetAction {
     #   -1978334975 / -1978334959 the app is running / in use by another app
     #   -1978334973 a file is in use
     $busyCodes = @(-1978334974, 1618, -1978334975, -1978334973, -1978334959)
-    $maxBusyRetries = 1
 
     # winget's exit code is not the last word: Chrome/Acrobat installers often
     # fail when the app is already there (or exit oddly while the app was in
@@ -1210,11 +1209,13 @@ function Invoke-WingetAction {
 
     # Busy: another installer / Windows Update grabbed the lock, or a file was
     # in use. Short pause, then one more try.
-    $attempt = 0
-    while ($exitCode -in $busyCodes -and $attempt -lt $maxBusyRetries) {
-        $attempt++
+    # At most ONE retry per install in total, whatever the reason (busy,
+    # hash mismatch or stale source). $retried tracks it.
+    $retried = $false
+    if ($exitCode -in $busyCodes) {
+        $retried = $true
         $pause = 15
-        Emit "Another install or update was in the way (code $exitCode). Waiting $pause s, then retry $attempt of $maxBusyRetries..." ([System.Drawing.Color]::Gold)
+        Emit "Another install or update was in the way (code $exitCode). Waiting $pause s, then retrying once..." ([System.Drawing.Color]::Gold)
         $until = (Get-Date).AddSeconds($pause)
         while ((Get-Date) -lt $until) {
             Start-Sleep -Milliseconds 250
@@ -1228,23 +1229,25 @@ function Invoke-WingetAction {
     # and Acrobat use "always latest" links) before the winget catalog caught
     # up. Refresh the catalog and try once more; the catalog is usually
     # updated within a day. --ignore-security-hash is deliberately NOT used.
-    if ($exitCode -eq -1978335215) {
+    if ($exitCode -eq -1978335215 -and -not $retried) {
+        $retried = $true
         Emit "The $DisplayName download no longer matches winget's catalog (the vendor released a new version). Refreshing the catalog and retrying..." ([System.Drawing.Color]::Gold)
         Run-Winget @("source","update") | Out-Null
         $exitCode = Invoke-Attempt $argList
         if (Test-Done $exitCode) { return "success" }
-        if ($exitCode -eq -1978335215) {
-            Emit "ERROR: winget's catalog has not caught up with the new $DisplayName release yet." ([System.Drawing.Color]::Salmon)
-            Emit "  Try again later (usually within a day), or install $DisplayName from the vendor's website." ([System.Drawing.Color]::Salmon)
-            return "error"
-        }
+    }
+    if ($exitCode -eq -1978335215) {
+        Emit "ERROR: winget's catalog has not caught up with the new $DisplayName release yet." ([System.Drawing.Color]::Salmon)
+        Emit "  Try again later (usually within a day), or install $DisplayName from the vendor's website." ([System.Drawing.Color]::Salmon)
+        return "error"
     }
 
     # Stale or broken source cache: reset sources and retry once.
     #   -1978335212 no packages found
     #   -1978335140 failed to extract archive
     $sourceCodes = @(-1978335212, -1978335140)
-    if ($exitCode -in $sourceCodes) {
+    if ($exitCode -in $sourceCodes -and -not $retried) {
+        $retried = $true
         $reason = switch ($exitCode) {
             -1978335212 { "could not find the package (source cache may be stale)" }
             -1978335140 { "failed to extract the download" }
