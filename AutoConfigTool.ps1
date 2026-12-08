@@ -1252,16 +1252,18 @@ function Scan_install_office { return "not-applied" }   # always shows unchecked
 function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 
-# ── Search Box: shrink to icon ────────────────────────────────────────────────
-# 0=Hidden 1=Icon 2=Box  -- desired: 1 (icon)
+# ── Search Box: hide ─────────────────────────────────────────────────────────
+# 0=Hidden 1=Icon 2=Box  -- desired: 0 (hidden). Same value as Settings >
+# Personalization > Taskbar > Search, so nothing is "managed".
+# (Task id kept as search_box_icon so saved state still lines up.)
 function Scan_search_box_icon {
     $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode"
-    if ($v -eq 1) { return "applied" } else { return "not-applied" }
+    if ($null -ne $v -and [int]$v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_search_box_icon {
-    $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 1
+    $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 0
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCortanaButton" 0
-    Write-Host "Search box set to icon; Cortana button hidden."
+    Write-Host "Taskbar search hidden; Cortana button hidden."
     if ($ok -and $ok2) { return "success" } else { return "error" }
 }
 function Revert_search_box_icon {
@@ -1737,7 +1739,7 @@ function Revert_disable_widgets {
 # (HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search\SearchOnTaskbarMode),
 # which locked the taskbar search setting as "managed by your organization".
 # That is gone; Remove-LegacyPolicyValues deletes it at startup. The search
-# box itself is handled by the "Shrink Search Box to Icon" task.
+# box itself is handled by the "Hide Taskbar Search" task.
 function Scan_disable_resume {
     $master    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed"
     $onedrive  = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed"
@@ -1922,7 +1924,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
-        [PSCustomObject]@{ id="search_box_icon";       name="Shrink Search Box to Icon";              description="Sets taskbar search to icon mode; hides Cortana button";     group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="taskbar_never_combine"; name="Never Combine Taskbar Buttons";          description="Shows separate buttons for each window on the taskbar";      group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar"; hasHkcu=$true },
