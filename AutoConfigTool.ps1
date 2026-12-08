@@ -5,6 +5,25 @@
 #   1. Add Scan_{id}, Apply_{id}, and Revert_{id} functions below.
 #   2. Add an entry to Get-TaskList.
 #
+# NO POLICY KEYS (rule kept since the bug fix below):
+#   Tasks must change settings the same way the user could in Settings or
+#   the app itself. Writing Group Policy / MDM values (anything under
+#   SOFTWARE\Policies, or HKCU\...\CurrentVersion\Policies\Explorer) makes
+#   Windows show "Some of these settings are managed by your organization".
+#   Browser policies (uBlock, background mode, notifications) are the one
+#   deliberate exception.
+#
+# BUG FIX -- "managed by your organization" (December 2026):
+#   Earlier versions of this tool wrote Windows policy values for Telemetry,
+#   Widgets, Cross-Device Resume (taskbar search) and Notepad. Those tasks
+#   now use normal settings, and the LEGACY POLICY CLEANUP section removes
+#   the old values on every launch so machines set up with an older version
+#   get corrected just by running this one. KEEP THAT SECTION and its list
+#   even if a related task is later changed, renamed or deleted: the cleanup
+#   is for machines that ran old versions, not for the current tasks. If a
+#   task ever stops writing some other value, add the old value to that list
+#   too instead of just deleting the code that wrote it.
+#
 # CHECKBOX MEANING (set automatically by startup scan):
 #   Checked   = setting IS currently active / software IS installed
 #   Unchecked = setting is NOT active / software NOT installed
@@ -1021,11 +1040,10 @@ function Revert_install_zoom { return Uninstall-WingetPackage "Zoom.Zoom" "Zoom"
 # The hive can only be edited while Notepad is closed, and needs admin
 # (reg load). Revert deletes the values so Notepad falls back to defaults.
 #
-# Also sets two Explorer recent-docs policies for the signed-in user, and the
-# official machine policy that turns off Notepad's AI (writing tools):
-#   HKLM\SOFTWARE\Policies\WindowsNotepad  DisableAIFeatures=1
-# HKCU\...\CurrentVersion\Policies is read-only for standard users, so when
-# elevated those values are written as admin into HKEY_USERS\<SID>.
+# Only Notepad's own settings are changed. Older versions also wrote the
+# NoRecentDocsHistory/NoRecentDocsMenu and DisableAIFeatures policies, which
+# made Windows show "Some of these settings are managed by your
+# organization"; Remove-LegacyPolicyValues deletes those at startup.
 $Script:NotepadSettingsRel  = "AppData\Local\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\Settings\settings.dat"
 $Script:NotepadHiveMount    = "ACT_NotepadSettings"
 $Script:NotepadTypeBool     = [uint32]0x5F5E10B
@@ -1041,11 +1059,6 @@ $Script:NotepadAppSettings = @(
     # Spell check: off (globally and for every per-extension override)
     @{ Name="SpellCheckState";    Kind="string"; Match='"Enabled":false';
        Value='{"Enabled":false,"FileExtensionsOverrides":[[".md",false],[".ass",false],[".lic",false],[".srt",false],[".lrc",false],[".txt",false]]}' }
-)
-$Script:NotepadPolicyValues = @(
-    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsHistory"; Value=1 },
-    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsMenu";    Value=1 },
-    @{ Hive="Machine"; Sub="SOFTWARE\Policies\WindowsNotepad";                            Name="DisableAIFeatures";   Value=1 }
 )
 $Script:InteractiveUserSid = $null
 
@@ -1071,17 +1084,6 @@ function Get-InteractiveUserSid {
     }
     $Script:InteractiveUserSid = $sid
     return $sid
-}
-
-function Get-NotepadPolicyPath {
-    param($Entry)
-    if ($Entry.Hive -eq "Machine") { return "HKLM:\$($Entry.Sub)" }
-    if ($Script:IsElevated) {
-        $sid = Get-InteractiveUserSid
-        if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) { return "Registry::HKEY_USERS\$sid\$($Entry.Sub)" }
-        Write-Host "WARNING: could not find the signed-in user's registry hive; recent-docs policy may fail to write."
-    }
-    return "HKCU:\$($Entry.Sub)"
 }
 
 # Raw registry access for Notepad's custom value types (.NET/PowerShell can't
@@ -1184,10 +1186,6 @@ function Invoke-WithNotepadHive {
 
 function Scan_notepad_classic {
     $allMatch = $true
-    foreach ($e in $Script:NotepadPolicyValues) {
-        $v = Get-RegValue (Get-NotepadPolicyPath $e) $e.Name
-        if ($null -eq $v -or "$v" -ne "$($e.Value)") { $allMatch = $false }
-    }
     $r = Invoke-WithNotepadHive -ReadOnly -Action {
         param($sub)
         $ok = $true
@@ -1218,9 +1216,6 @@ function Apply_notepad_classic {
         return "error"
     }
     $ok = $true
-    foreach ($e in $Script:NotepadPolicyValues) {
-        if (-not (Set-RegValue (Get-NotepadPolicyPath $e) $e.Name $e.Value)) { $ok = $false }
-    }
     $r = Invoke-WithNotepadHive -Action {
         param($sub)
         $failed = @()
@@ -1241,7 +1236,7 @@ function Apply_notepad_classic {
     if (-not $r.Ok) { Write-Host "ERROR: $($r.Error)"; $ok = $false }
     elseif ($r.Result) { Write-Host "ERROR writing Notepad settings: $($r.Result -join ', ')"; $ok = $false }
     if ($ok) {
-        Write-Host "Notepad set to: new session on start, files open in new window, formatting/recent files/autocorrect/spell check/writing tools off. Recent-document history disabled."
+        Write-Host "Notepad set to: new session on start, files open in new window, formatting/recent files/autocorrect/spell check/writing tools off."
         return "success"
     }
     return "error"
@@ -1253,9 +1248,6 @@ function Revert_notepad_classic {
         return "error"
     }
     $ok = $true
-    foreach ($e in $Script:NotepadPolicyValues) {
-        if (-not (Remove-RegValue (Get-NotepadPolicyPath $e) $e.Name)) { $ok = $false }
-    }
     $r = Invoke-WithNotepadHive -Action {
         param($sub)
         $failed = @()
@@ -1268,7 +1260,7 @@ function Revert_notepad_classic {
     if (-not $r.Ok) { Write-Host "ERROR: $($r.Error)"; $ok = $false }
     elseif ($r.Result) { Write-Host "ERROR resetting Notepad settings: $($r.Result -join ', ')"; $ok = $false }
     if ($ok) {
-        Write-Host "Notepad settings and recent-document policies restored to Windows defaults."
+        Write-Host "Notepad settings restored to Windows defaults."
         return "success"
     }
     return "error"
@@ -1279,16 +1271,18 @@ function Scan_install_office { return "not-applied" }   # always shows unchecked
 function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 
-# ── Search Box: shrink to icon ────────────────────────────────────────────────
-# 0=Hidden 1=Icon 2=Box  -- desired: 1 (icon)
+# ── Search Box: hide ─────────────────────────────────────────────────────────
+# 0=Hidden 1=Icon 2=Box  -- desired: 0 (hidden). Same value as Settings >
+# Personalization > Taskbar > Search, so nothing is "managed".
+# (Task id kept as search_box_icon so saved state still lines up.)
 function Scan_search_box_icon {
     $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode"
-    if ($v -eq 1) { return "applied" } else { return "not-applied" }
+    if ($null -ne $v -and [int]$v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_search_box_icon {
-    $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 1
+    $ok  = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 0
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCortanaButton" 0
-    Write-Host "Search box set to icon; Cortana button hidden."
+    Write-Host "Taskbar search hidden; Cortana button hidden."
     if ($ok -and $ok2) { return "success" } else { return "error" }
 }
 function Revert_search_box_icon {
@@ -1473,24 +1467,30 @@ function Revert_update_semi_annual {
     if ($ok) { return "success" } else { return "error" }
 }
 
-# ── Disable Telemetry (AllowTelemetry + DiagTrack service) ───────────────────
+# ── Disable Telemetry (diagnostic data level + DiagTrack service) ───────────
+# Uses the value the Settings app itself writes for Privacy > Diagnostics &
+# feedback > "Send optional diagnostic data" (1 = Required only, 3 = Optional
+# on), NOT the Group Policy value under SOFTWARE\Policies, which makes
+# Settings say "Some of these settings are managed by your organization".
+# (0 = Security level is only honoured on Enterprise/Education anyway.)
+$Script:TelemetrySettingsKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection"
 function Scan_disable_telemetry {
-    $v   = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry"
+    $v   = Get-RegValue $Script:TelemetrySettingsKey "AllowTelemetry"
     $svc = Get-Service -Name "DiagTrack" -ErrorAction SilentlyContinue
-    if ($v -eq 0 -and $svc -and $svc.StartType -eq "Disabled") { return "applied" } else { return "not-applied" }
+    if ($null -ne $v -and [int]$v -le 1 -and $svc -and $svc.StartType -eq "Disabled") { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_telemetry {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 0
+    $ok = Set-RegValue $Script:TelemetrySettingsKey "AllowTelemetry" 1
     Stop-Service -Name "DiagTrack" -Force -ErrorAction SilentlyContinue
     Set-Service  -Name "DiagTrack" -StartupType Disabled -ErrorAction SilentlyContinue
-    Write-Host "Telemetry policy set to 0; DiagTrack service disabled."
+    Write-Host "Optional diagnostic data turned off (Required only); DiagTrack service disabled."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_telemetry {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 3
+    $ok = Set-RegValue $Script:TelemetrySettingsKey "AllowTelemetry" 3
     Set-Service  -Name "DiagTrack" -StartupType Automatic -ErrorAction SilentlyContinue
     Start-Service -Name "DiagTrack" -ErrorAction SilentlyContinue
-    Write-Host "Telemetry restored to Full; DiagTrack service re-enabled."
+    Write-Host "Optional diagnostic data turned back on; DiagTrack service re-enabled."
     if ($ok) { return "success" } else { return "error" }
 }
 
@@ -1701,38 +1701,47 @@ function Revert_disable_task_view {
     if ($ok) { return "success" } else { return "error" }
 }
 
-# ── Disable Widgets ───────────────────────────────────────────────────────────
-# TaskbarDa (HKCU\...\Explorer\Advanced) is UCPD-protected on Win11 22H2+.
-# UCPD blocks writes to it regardless of privilege level or which user token
-# performs the write -- confirmed by "Attempted to perform an unauthorized
-# operation" even from a de-elevated interactive-user write. There is no
-# supported registry bypass for this; the only sanctioned lever is the
-# machine policy below.
-#
-# HKLM\SOFTWARE\Policies\Microsoft\Dsh\AllowNewsAndInterests is the GPO/MDM-
-# backed policy for this (see Microsoft's NewsAndInterests policy CSP). It is
-# NOT live -- Microsoft and multiple documented deployment scripts (Intune/
-# NinjaOne configs for this exact setting) confirm it only takes effect on
-# the user's next full sign-in or a machine restart. An explorer.exe restart
-# does NOT force Windows to re-evaluate this policy, so we don't attempt one
-# here -- doing so gave the false impression of an immediate fix earlier.
-# We tell the user a sign-out/restart is required so behavior isn't a
-# silent no-op from their perspective.
+# ── Remove Widgets ────────────────────────────────────────────────────────────
+# Hiding the button needs TaskbarDa (HKCU\...\Explorer\Advanced), which the
+# UCPD driver blocks on current Windows 11 builds, and the only other lever
+# is the AllowNewsAndInterests policy, which makes Taskbar settings say
+# "Some of these settings are managed by your organization". So instead we
+# remove the Windows Web Experience Pack, the Store app that provides
+# Widgets: no app, no button, no policy. Revert reinstalls it from the
+# Microsoft Store via winget. The old policy value is deleted at startup by
+# Remove-LegacyPolicyValues.
+$Script:WidgetsPackageName = "MicrosoftWindows.Client.WebExperience"
+$Script:WidgetsStoreId     = "9MSSGKG348SP"
 function Scan_disable_widgets {
-    $v = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests"
-    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+    try {
+        $pkg = Get-AppxPackage -AllUsers -Name $Script:WidgetsPackageName -ErrorAction Stop
+        if ($pkg) { return "not-applied" } else { return "applied" }
+    } catch { return "error" }
 }
 function Apply_disable_widgets {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
-    Write-Host "Widgets policy set to disabled (AllowNewsAndInterests=0)."
-    Write-Host "NOTE: This takes effect on next sign-out/sign-in or restart -- it will not disappear from the taskbar immediately."
-    if ($ok) { return "success" } else { return "error" }
+    $ok = $true
+    try {
+        Get-Process -Name "Widgets","WidgetService" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        $pkgs = @(Get-AppxPackage -AllUsers -Name $Script:WidgetsPackageName -ErrorAction Stop)
+        foreach ($pkg in $pkgs) {
+            try { Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop }
+            catch { Write-Host "ERROR removing $($pkg.PackageFullName): $($_.Exception.Message)"; $ok = $false }
+        }
+    } catch { Write-Host "ERROR: $($_.Exception.Message)"; $ok = $false }
+    if ($ok) {
+        Write-Host "Widgets (Windows Web Experience Pack) removed."
+        Restart-ExplorerForInteractiveUser
+        return "success"
+    }
+    return "error"
 }
 function Revert_disable_widgets {
-    $ok = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 1
-    Write-Host "Widgets policy set to allowed (AllowNewsAndInterests=1)."
-    Write-Host "NOTE: This takes effect on next sign-out/sign-in or restart -- it will not reappear on the taskbar immediately."
-    if ($ok) { return "success" } else { return "error" }
+    $r = Install-WingetPackage $Script:WidgetsStoreId "Windows Web Experience Pack (Widgets)" -ExtraArgs @("--source","msstore") -OutputBox $txtOutput
+    if ($r -eq "success") {
+        Write-Host "Widgets reinstalled. Turn the button on in Settings > Personalization > Taskbar if it doesn't appear."
+        Restart-ExplorerForInteractiveUser
+    }
+    return $r
 }
 
 # ── Disable Resume (Cross-Device Resume / Phone Link handoff) ─────────────────
@@ -1745,32 +1754,34 @@ function Revert_disable_widgets {
 #   IsResumeAllowed           0 = off, 1 = on
 #   IsOneDriveResumeAllowed   0 = off, 1 = on  (per-app sub-toggle)
 #
-# We also enforce the machine-wide "Configure search on the taskbar" policy
-# at HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search\SearchOnTaskbarMode = 0
-# (Hide). NOTE: the user reported the path as
-#   HKLM\SOFTWARE\Microsoft\PolicyManager\default\Search\ConfigureSearchOnTaskbarMode
-# but that PolicyManager\default hive is a read-only CSP metadata snapshot,
-# not a writable settings location -- and the value name is actually
-# "SearchOnTaskbarMode" (not "KeySetHandleTagsInformation"). The
-# documented GPO-mapped writable path is the one we use below.
+# The taskbar app button for Resume (Settings > Personalization > Taskbar >
+# Taskbar items > Resume) is a separate per-user value:
+#   HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
+#   IsEnabled                 0 = off, 1 = on (default)
+#
+# Older versions also set the "Configure search on the taskbar" policy
+# (HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search\SearchOnTaskbarMode),
+# which locked the taskbar search setting as "managed by your organization".
+# That is gone; Remove-LegacyPolicyValues deletes it at startup. The search
+# box itself is handled by the "Hide Taskbar Search" task.
 function Scan_disable_resume {
     $master    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed"
     $onedrive  = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed"
-    $searchPol = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode"
-    if (($master -eq 0) -and ($onedrive -eq 0) -and ($searchPol -eq 0)) { return "applied" } else { return "not-applied" }
+    $button    = Get-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled"
+    if (($master -eq 0) -and ($onedrive -eq 0) -and ($null -ne $button -and [int]$button -eq 0)) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_resume {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 0
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 0
-    $ok3 = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode" 0
-    Write-Host "Cross-Device Resume disabled; search-on-taskbar policy set to Hide (0)."
+    $ok3 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled" 0
+    Write-Host "Cross-Device Resume disabled; Resume taskbar button turned off."
     if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
 }
 function Revert_disable_resume {
     $ok1 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsResumeAllowed" 1
     $ok2 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" "IsOneDriveResumeAllowed" 1
-    $ok3 = Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "SearchOnTaskbarMode" 3
-    Write-Host "Cross-Device Resume re-enabled; search-on-taskbar policy restored to default (3 = Search box)."
+    $ok3 = Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "IsEnabled" 1
+    Write-Host "Cross-Device Resume re-enabled; Resume taskbar button turned on."
     if ($ok1 -and $ok2 -and $ok3) { return "success" } else { return "error" }
 }
 
@@ -1846,6 +1857,96 @@ function Revert_start_list_view {
 }
 
 # =============================================================================
+# LEGACY POLICY CLEANUP  --  PERMANENT, DO NOT REMOVE
+# Bug fix for older versions of this tool, which wrote Windows Group Policy
+# values that make Settings show "Some of these settings are managed by your
+# organization". At every launch this removes the exact values those versions
+# wrote (only when the value still holds what the tool wrote, so anything set
+# by a real administrator is left alone), then deletes policy keys the tool
+# created if they are now empty. Browser policies are kept on purpose and are
+# not touched here.
+#
+# This section is independent of the current tasks. Keep every entry even if
+# the task it names is changed, renamed or removed: a PC set up years ago
+# with an old version still needs the cleanup. Only ever ADD entries here.
+#
+# What older versions wrote, and what replaced it (fixed December 2026):
+#   Disable Telemetry   SOFTWARE\Policies\Microsoft\Windows\DataCollection
+#                       AllowTelemetry 0 (apply) / 3 (revert)
+#                       -> now the Settings app's own diagnostic data value
+#   Disable Widgets     SOFTWARE\Policies\Microsoft\Dsh
+#                       AllowNewsAndInterests 0 (apply) / 1 (revert)
+#                       -> now removes the Widgets app instead
+#   Disable Resume      SOFTWARE\Policies\Microsoft\Windows\Windows Search
+#                       SearchOnTaskbarMode 0 (apply) / 3 (revert)
+#                       -> dropped; "Hide Taskbar Search" uses the user setting
+#   Notepad Classic     SOFTWARE\Policies\WindowsNotepad DisableAIFeatures 1
+#                       HKCU ...\CurrentVersion\Policies\Explorer
+#                       NoRecentDocsHistory 1, NoRecentDocsMenu 1
+#                       -> dropped; Notepad's own settings cover it
+# =============================================================================
+$Script:LegacyPolicyValues = @(
+    @{ Hive="Machine"; Sub="SOFTWARE\Policies\Microsoft\Windows\DataCollection";      Name="AllowTelemetry";        Values=@(0,3); Task="Disable Telemetry & DiagTrack" },
+    @{ Hive="Machine"; Sub="SOFTWARE\Policies\Microsoft\Dsh";                         Name="AllowNewsAndInterests"; Values=@(0,1); Task="Remove Widgets" },
+    @{ Hive="Machine"; Sub="SOFTWARE\Policies\Microsoft\Windows\Windows Search";      Name="SearchOnTaskbarMode";   Values=@(0,3); Task="Disable Cross-Device Resume" },
+    @{ Hive="Machine"; Sub="SOFTWARE\Policies\WindowsNotepad";                        Name="DisableAIFeatures";     Values=@(1);   Task="Notepad: Classic Behavior" },
+    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsHistory"; Values=@(1); Task="Notepad: Classic Behavior" },
+    @{ Hive="User";    Sub="Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"; Name="NoRecentDocsMenu";    Values=@(1); Task="Notepad: Classic Behavior" }
+)
+# Keys the old versions created and that may be deleted once empty.
+$Script:LegacyPolicyKeys = @(
+    "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+    "HKLM:\SOFTWARE\Policies\Microsoft\Dsh",
+    "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+    "HKLM:\SOFTWARE\Policies\WindowsNotepad"
+)
+
+# Registry roots of every user profile hive currently loaded (the signed-in
+# user and anyone else signed in), since the old tool wrote the recent-docs
+# policies into whichever user was signed in at the time.
+function Get-LoadedUserHiveRoots {
+    $roots = @()
+    try {
+        foreach ($k in (Get-ChildItem "Registry::HKEY_USERS" -ErrorAction Stop)) {
+            if ($k.PSChildName -match '^S-1-5-21-[\d-]+$') { $roots += "Registry::HKEY_USERS\$($k.PSChildName)" }
+        }
+    } catch {}
+    if (-not $roots) { $roots = @("HKCU:") }
+    return $roots
+}
+
+# Returns the list of "task: value" strings that were removed.
+function Remove-LegacyPolicyValues {
+    if (-not $Script:IsElevated) { return @() }
+    $removed = @()
+    foreach ($e in $Script:LegacyPolicyValues) {
+        $paths = if ($e.Hive -eq "Machine") { @("HKLM:\$($e.Sub)") } else { Get-LoadedUserHiveRoots | ForEach-Object { "$_\$($e.Sub)" } }
+        foreach ($path in $paths) {
+            try { $v = [int](Get-ItemPropertyValue -Path $path -Name $e.Name -ErrorAction Stop) } catch { continue }
+            if ($v -notin $e.Values) { continue }
+            try {
+                Remove-ItemProperty -Path $path -Name $e.Name -Force -ErrorAction Stop
+                $removed += "$($e.Task): $($e.Name)"
+                Write-Log "Legacy cleanup: removed $path\$($e.Name) (was $v)"
+            } catch {
+                Write-Log "Legacy cleanup: could not remove $path\$($e.Name): $($_.Exception.Message)" "ERROR"
+            }
+        }
+    }
+    foreach ($key in $Script:LegacyPolicyKeys) {
+        try {
+            if (-not (Test-Path $key)) { continue }
+            $item = Get-Item $key -ErrorAction Stop
+            if ($item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) {
+                Remove-Item $key -Force -ErrorAction Stop
+                Write-Log "Legacy cleanup: removed empty key $key"
+            }
+        } catch {}
+    }
+    return $removed
+}
+
+# =============================================================================
 # TASK LIST  --  order controls display order in UI
 # defaultEnabled only matters for tasks where scan always returns "not-applied"
 # (e.g. MS Office).  All others are set by the startup scan.
@@ -1865,29 +1966,29 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Also turns off Windows recent-document history. Close Notepad first."; group="Software"; win11Only=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
-        [PSCustomObject]@{ id="search_box_icon";       name="Shrink Search Box to Icon";              description="Sets taskbar search to icon mode; hides Cortana button";     group="Taskbar"; hasHkcu=$true },
+        [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="taskbar_never_combine"; name="Never Combine Taskbar Buttons";          description="Shows separate buttons for each window on the taskbar";      group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar"; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_widgets";       name="Disable Widgets Button";                 description="Hides the Widgets (news & interests) button from the taskbar"; group="Taskbar"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_widgets";       name="Remove Widgets";                         description="Removes the Widgets app (Windows Web Experience Pack), which also removes its taskbar button. Revert reinstalls it from the Microsoft Store"; group="Taskbar"; win11Only=$true },
         [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and locks the taskbar search policy to Hide (SearchOnTaskbarMode=0)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Sets AllowTelemetry=0 and disables the DiagTrack service"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
@@ -2976,6 +3077,17 @@ $Form.Add_Shown({
         $txtOutput.AppendText("Windows 10 detected -- Windows 11-only tasks are disabled.`r`n")
     }
     $txtOutput.AppendText("`r`n")
+
+    # Remove Group Policy values left by older versions of this tool
+    $legacy = @(Remove-LegacyPolicyValues)
+    if ($legacy.Count -gt 0) {
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("Removed $($legacy.Count) policy setting(s) left by an older version of this tool (these caused `"managed by your organization`" messages):`r`n")
+        $txtOutput.SelectionColor = $clrText
+        foreach ($l in $legacy) { $txtOutput.AppendText("  - $l`r`n") }
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("Settings take full effect after the next sign-out or restart. Re-apply any of those tasks below to use the new method.`r`n`r`n")
+    }
 
     # Only the Configuration tab is scanned at startup; the other tabs scan when opened
     $Script:ScanBusy = $true
