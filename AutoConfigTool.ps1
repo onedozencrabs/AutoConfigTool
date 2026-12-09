@@ -2267,19 +2267,19 @@ function Remove-LegacyPolicyValues {
 function Get-TaskList {
     return @(
         # ── Browser Policies ──────────────────────────────────────────────────
-        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser" },
+        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser"; tab="optimize" },
         [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser" },
+        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser"; tab="optimize" },
         # ── Software ──────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="install_chrome";        name="Install Google Chrome";                   description="Installs Google Chrome via winget";                          group="Software" },
         [PSCustomObject]@{ id="install_acrobat";       name="Install Adobe Acrobat Reader";            description="Installs Adobe Acrobat Reader (64-bit) via winget";          group="Software" },
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
@@ -2288,20 +2288,20 @@ function Get-TaskList {
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar"; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_widgets";       name="Remove Widgets";                         description="Removes the Widgets app (Windows Web Experience Pack), which also removes its taskbar button. Revert reinstalls it from the Microsoft Store"; group="Taskbar"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_widgets";       name="Remove Widgets";                         description="Removes the Widgets app (Windows Web Experience Pack), which also removes its taskbar button. Revert reinstalls it from the Microsoft Store"; group="Taskbar"; win11Only=$true; tab="optimize" },
         [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true; tab="optimize" },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy"; tab="optimize" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
@@ -2565,12 +2565,13 @@ $GroupControls = @{}   # groupKey -> @{ Header=panel; Checkbox=cb; Arrow=lbl; Ca
 $TaskGroupKey  = @{}   # taskId   -> groupKey ("<tabKey>|<groupName>", or "" when the task has no group)
 
 # Left-hand task tabs, in display order. A task picks its tab with an
-# optional tab="config|install|remove" property; without one, install_*
-# tasks go to App Install and everything else to Configuration.
+# optional tab="config|optimize|install|remove" property; without one,
+# install_* tasks go to Install and everything else to Configure.
 $TabDefs = @(
-    [PSCustomObject]@{ Key = "config";  Title = "Configuration"; Empty = "No configuration tasks." }
-    [PSCustomObject]@{ Key = "install"; Title = "App Install";   Empty = "No app install tasks." }
-    [PSCustomObject]@{ Key = "remove";  Title = "App Removal";   Empty = "No app removal tasks yet." }
+    [PSCustomObject]@{ Key = "config";   Title = "Configure"; Empty = "No configuration tasks." }
+    [PSCustomObject]@{ Key = "optimize"; Title = "Optimize";  Empty = "No optimization tasks yet." }
+    [PSCustomObject]@{ Key = "install";  Title = "Install";   Empty = "No app install tasks." }
+    [PSCustomObject]@{ Key = "remove";   Title = "Remove";    Empty = "No app removal tasks yet." }
 )
 $TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
 $TabButtons = @{}   # tabKey -> tab strip button
@@ -2670,7 +2671,7 @@ function Select-TaskTab {
             $pnl.Visible = $false
         }
     }
-    # Tabs other than Configuration are scanned the first time they are opened
+    # Tabs not scanned at startup are scanned the first time they are opened
     if ($Form -and $Form.Visible) { Invoke-TabScanIfNeeded }
 }
 
@@ -2831,7 +2832,7 @@ foreach ($td in $TabDefs) {
     $btnTab.Tag       = $td.Key
     $btnTab.FlatStyle = "Flat"
     $btnTab.Font      = $fontBold
-    $btnTab.Size      = New-Object System.Drawing.Size(118, 28)
+    $btnTab.Size      = New-Object System.Drawing.Size(104, 28)
     $btnTab.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 4, 0)
     $btnTab.Cursor    = "Hand"
     $btnTab.Add_Click({ param($s, $e) Select-TaskTab -Tab $s.Tag })
@@ -3188,7 +3189,7 @@ foreach ($task in $Tasks) {
     $TabCardY[$tabKey] = $cardY
 }
 
-# Placeholder text for tabs with no tasks (App Removal for now)
+# Placeholder text for tabs with no tasks (Remove for now)
 foreach ($td in $TabDefs) {
     $pnl = $TabScroll[$td.Key]
     if ($pnl.Controls.Count -eq 0) {
@@ -3213,7 +3214,7 @@ function Invoke-ScanAll {
     $counts = [PSCustomObject]@{ Applied = 0; Pending = 0; Errors = 0 }
     # Only the listed tabs are scanned (default: every tab scanned so far plus
     # the one showing). Unopened tabs wait until the user opens them, which
-    # keeps slow winget checks for App Install out of startup.
+    # keeps slow winget checks for Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
     $directHkcu = Test-HkcuDirectRead
@@ -3606,10 +3607,10 @@ $Form.Add_Shown({
         $txtOutput.AppendText("Settings take full effect after the next sign-out or restart. Re-apply any of those tasks below to use the new method.`r`n`r`n")
     }
 
-    # Only the Configuration tab is scanned at startup; the other tabs scan when opened
+    # Configure and Optimize (quick registry checks) are scanned at startup; Install and Remove scan when opened
     $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false
-    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config")
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config","optimize")
     $btnScan.Enabled = $true; $btnApply.Enabled = $true
     $Script:ScanBusy = $false
     $summary = "Startup scan: $($counts.Applied) active, $($counts.Pending) inactive"
