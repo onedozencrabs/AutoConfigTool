@@ -885,6 +885,14 @@ $Script:AppDetection = @{
         AppPaths = @("Winword.exe")
         Names = @()
     }
+    "TheDocumentFoundation.LibreOffice" = @{
+        Exes  = @("%ProgramFiles%\LibreOffice\program\soffice.exe",
+                  "%ProgramFiles(x86)%\LibreOffice\program\soffice.exe")
+        AppPaths = @("soffice.exe")
+        # "LibreOffice 24.8.4.2" etc., not "LibreOffice ... Help Pack"
+        Names = @('^LibreOffice \d+(\.\d+)*$')
+        UninstallArgs = "/qn"   # MSI install; Uninstall-FromArp runs msiexec /x /qn
+    }
 }
 
 # Profile folder of the signed-in user (not the elevated admin account).
@@ -1669,6 +1677,13 @@ function Revert_notepad_classic {
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
 function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
+
+# ── Install LibreOffice (optional: not checked by Recommended) ────────────────
+function Scan_install_libreoffice {
+    if (Test-AppInstalled "TheDocumentFoundation.LibreOffice") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_libreoffice  { return Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" -OutputBox $txtOutput }
+function Revert_install_libreoffice { return Uninstall-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" -OutputBox $txtOutput }
 
 # ── Search Box: hide ─────────────────────────────────────────────────────────
 # 0=Hidden 1=Icon 2=Box  -- desired: 0 (hidden). Same value as Settings >
@@ -2580,6 +2595,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
         [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
+        [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
