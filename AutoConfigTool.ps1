@@ -3991,11 +3991,11 @@ function Write-Log {
 # =============================================================================
 # SELF-UPDATE  (from the main branch of the public GitHub repo)
 # =============================================================================
-# Downloads AutoConfigTool.ps1 from main and compares it with this copy
-# (line endings ignored). If they differ, the user is offered the update; the
-# new file is checked for PowerShell syntax errors before it replaces this one,
-# the old copy is kept as AutoConfigTool.ps1.bak, and the tool restarts.
-# AutoConfigTool.bat next to this script is refreshed at the same time.
+# Lists every file at the root of the main branch and compares each with the
+# copy next to this script (line endings ignored). If any differ or are
+# missing, the user is offered the update; a new AutoConfigTool.ps1 is checked
+# for PowerShell syntax errors first, the old copy of each file is kept as
+# <name>.bak, and the tool restarts.
 # No token is needed because the repository is public.
 $Script:UpdateRepo   = "onedozencrabs/AutoConfigTool"
 $Script:UpdateBranch = "main"
@@ -4008,7 +4008,8 @@ function Get-UpdateBytes {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch {}
     # Query string sidesteps stale caches between the PC and GitHub
-    $req = [System.Net.HttpWebRequest]::Create("$Url`?nocache=$([DateTime]::UtcNow.Ticks)")
+    $sep = if ($Url.Contains("?")) { "&" } else { "?" }
+    $req = [System.Net.HttpWebRequest]::Create("$Url$($sep)nocache=$([DateTime]::UtcNow.Ticks)")
     $req.Timeout          = $TimeoutMs
     $req.ReadWriteTimeout = $TimeoutMs
     $req.UserAgent        = "AutoConfigTool-Updater"
@@ -4029,70 +4030,110 @@ function ConvertTo-UpdateText {
     return ($text -replace "`r`n", "`n").TrimEnd()
 }
 
-function Get-UpdateInfo {
-    # Returns @{ Status = "update" | "current" | "error"; Message; PsBytes; BatBytes }
+function Get-UpdateFileList {
+    # Names of every file at the root of the main branch, via the GitHub API.
+    # Falls back to the two files the tool always ships with if the API can't
+    # be reached (e.g. its unauthenticated rate limit is used up).
     param([int]$TimeoutMs = 10000)
-    $info = @{ Status = "error"; Message = ""; PsBytes = $null; BatBytes = $null }
+    $names = @("AutoConfigTool.ps1", "AutoConfigTool.bat")
+    try {
+        $json  = [System.Text.Encoding]::UTF8.GetString(
+            (Get-UpdateBytes "https://api.github.com/repos/$($Script:UpdateRepo)/contents?ref=$($Script:UpdateBranch)" $TimeoutMs))
+        $items = $json | ConvertFrom-Json
+        $names += @($items | Where-Object { $_.type -eq "file" } | ForEach-Object { $_.name })
+    } catch {
+        Write-Log "Update check: couldn't list files on GitHub, checking the main files only ($($_.Exception.Message))" "WARN"
+    }
+    # Root-level file names only; nothing that could point outside this folder
+    return @($names | Where-Object { $_ -and $_ -notmatch '[\\/:]' -and $_ -notmatch '^\.' } | Select-Object -Unique)
+}
+
+function Get-UpdateInfo {
+    # Compares every file on the main branch with the copy next to this script.
+    # Returns @{ Status = "update" | "current" | "error"; Message; Files }
+    # where Files is a list of @{ Name; Bytes } that differ or are missing here.
+    param([int]$TimeoutMs = 10000)
+    $info = @{ Status = "error"; Message = ""; Files = @() }
     if (-not $Script:SelfPath -or -not (Test-Path $Script:SelfPath)) {
         $info.Message = "Can't locate this script file on disk."
         return $info
     }
-    try {
-        $remote = Get-UpdateBytes "$($Script:UpdateBase)/AutoConfigTool.ps1" $TimeoutMs
-    } catch {
-        $info.Message = "Couldn't reach GitHub: $($_.Exception.Message)"
-        return $info
+    $dir     = Split-Path -Parent $Script:SelfPath
+    $selfName = Split-Path -Leaf $Script:SelfPath
+    $changed = New-Object System.Collections.ArrayList
+
+    foreach ($name in (Get-UpdateFileList $TimeoutMs)) {
+        try {
+            $remote = Get-UpdateBytes "$($Script:UpdateBase)/$name" $TimeoutMs
+        } catch {
+            if ($name -eq "AutoConfigTool.ps1") {
+                $info.Message = "Couldn't reach GitHub: $($_.Exception.Message)"
+                return $info
+            }
+            Write-Log "Update check: couldn't download $name ($($_.Exception.Message))" "WARN"
+            continue
+        }
+        $localPath = if ($name -eq "AutoConfigTool.ps1") { $Script:SelfPath } else { Join-Path $dir $name }
+        if (Test-Path -LiteralPath $localPath) {
+            $same = (ConvertTo-UpdateText $remote) -ceq (ConvertTo-UpdateText ([System.IO.File]::ReadAllBytes($localPath)))
+            if ($same) { continue }
+        }
+        if ($name -eq "AutoConfigTool.ps1") {
+            # Sanity-check the new script before ever offering it
+            $remoteText  = ConvertTo-UpdateText $remote
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$parseErrors)
+            if ($remoteText.Length -lt 1000 -or $remoteText -notmatch 'function Get-TaskList' -or
+                ($parseErrors -and $parseErrors.Count -gt 0)) {
+                $info.Message = "The version on GitHub failed validation, so it was not offered."
+                return $info
+            }
+        }
+        [void]$changed.Add(@{ Name = $name; Bytes = $remote })
     }
-    $remoteText = ConvertTo-UpdateText $remote
-    $localText  = ConvertTo-UpdateText ([System.IO.File]::ReadAllBytes($Script:SelfPath))
-    if ($remoteText -ceq $localText) {
+
+    if ($changed.Count -eq 0) {
         $info.Status = "current"; $info.Message = "Auto Config Tool is up to date."
         return $info
     }
-
-    # Sanity-check the download before ever offering it
-    $parseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseInput($remoteText, [ref]$null, [ref]$parseErrors)
-    if ($remoteText.Length -lt 1000 -or $remoteText -notmatch 'function Get-TaskList' -or
-        ($parseErrors -and $parseErrors.Count -gt 0)) {
-        $info.Message = "The version on GitHub failed validation, so it was not offered."
-        return $info
-    }
-
-    try { $info.BatBytes = Get-UpdateBytes "$($Script:UpdateBase)/AutoConfigTool.bat" $TimeoutMs } catch {}
-    $info.PsBytes = $remote
+    $info.Files   = @($changed)
     $info.Status  = "update"
-    $info.Message = "A newer version is available on GitHub ($($Script:UpdateRepo), $($Script:UpdateBranch) branch)."
+    $info.Message = "A newer version is available on GitHub ($($Script:UpdateRepo), $($Script:UpdateBranch) branch). Changed: $(($changed | ForEach-Object { $_.Name }) -join ', ')."
     return $info
 }
 
 function Install-Update {
-    # Replaces this script (and the .bat beside it) with the downloaded copies.
-    # Returns $true on success.
+    # Writes every changed file next to this script, keeping the previous copy
+    # of each as <name>.bak. The script itself goes first; if it fails nothing
+    # else is touched. Returns $true on success.
     param($Info)
-    $self = $Script:SelfPath
-    $tmp  = "$self.new"
-    try {
-        [System.IO.File]::WriteAllBytes($tmp, $Info.PsBytes)
-        Copy-Item -LiteralPath $self -Destination "$self.bak" -Force -ErrorAction Stop
-        Move-Item -LiteralPath $tmp  -Destination $self -Force -ErrorAction Stop
-        Write-Log "Self-update: replaced $self (previous copy saved as $self.bak)."
-    } catch {
-        Write-Log "Self-update failed: $($_.Exception.Message)" "ERROR"
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        return $false
-    }
-
-    $bat = Join-Path (Split-Path -Parent $self) "AutoConfigTool.bat"
-    if ($Info.BatBytes -and (Test-Path $bat)) {
+    $dir   = Split-Path -Parent $Script:SelfPath
+    $files = @($Info.Files | Sort-Object { if ($_.Name -eq "AutoConfigTool.ps1") { 0 } else { 1 } })
+    foreach ($f in $files) {
+        $isSelf = $f.Name -eq "AutoConfigTool.ps1"
+        $target = if ($isSelf) { $Script:SelfPath } else { Join-Path $dir $f.Name }
+        $tmp    = "$target.new"
         try {
-            $newBat = ConvertTo-UpdateText $Info.BatBytes
-            if ($newBat.Length -gt 0 -and $newBat -cne (ConvertTo-UpdateText ([System.IO.File]::ReadAllBytes($bat)))) {
+            if ($f.Name -match '\.(bat|cmd)$') {
                 # cmd.exe wants CRLF line endings
-                [System.IO.File]::WriteAllText($bat, (($newBat -replace "`n", "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
-                Write-Log "Self-update: replaced $bat."
+                $text = ConvertTo-UpdateText $f.Bytes
+                [System.IO.File]::WriteAllText($tmp, (($text -replace "`n", "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
+            } else {
+                [System.IO.File]::WriteAllBytes($tmp, $f.Bytes)
             }
-        } catch { Write-Log "Self-update: couldn't update $bat ($($_.Exception.Message))" "WARN" }
+            if (Test-Path -LiteralPath $target) {
+                Copy-Item -LiteralPath $target -Destination "$target.bak" -Force -ErrorAction Stop
+            }
+            Move-Item -LiteralPath $tmp -Destination $target -Force -ErrorAction Stop
+            Write-Log "Self-update: replaced $target."
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            if ($isSelf) {
+                Write-Log "Self-update failed: $($_.Exception.Message)" "ERROR"
+                return $false
+            }
+            Write-Log "Self-update: couldn't update $target ($($_.Exception.Message))" "WARN"
+        }
     }
     return $true
 }
