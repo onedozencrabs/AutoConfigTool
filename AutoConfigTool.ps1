@@ -2703,6 +2703,12 @@ function Remove-LegacyPolicyValues {
 #   - known program folders (Folders) that still contain an .exe, in Program
 #     Files, ProgramData, and every user's AppData (%LOCALAPPDATA% and
 #     %APPDATA% are expanded for every profile on the PC)
+#   - the deep scan (see Invoke-DeepScan): every program file on the system
+#     drive outside Windows, and every program that runs as a service,
+#     startup item, scheduled task or process, identified by its built-in
+#     product info (FileRx) and code signer (SignerRx), so renamed or
+#     repackaged copies are still found. Publisher in Programs and Features
+#     is matched against SignerRx too.
 #
 # REMOVING IT (Invoke-RemoveTarget) uses the app's own uninstaller:
 #   end its running programs (ProcRx, or anything running from its folders), then
@@ -2727,40 +2733,54 @@ function Remove-LegacyPolicyValues {
 # Windows, Program Files / ProgramData themselves, profile folders and similar.
 #
 # TO ADD AN APP: add an entry below. Rx matches the Programs and Features
-# DisplayName and also the names of Run values and scheduled tasks.
+# DisplayName and also the names of Run values and scheduled tasks. FileRx
+# matches a file's ProductName / FileDescription / OriginalFilename /
+# InternalName / file name. SignerRx matches the code-signing company and
+# publisher; only set it when that company makes nothing else.
 $Script:RemoveTargets = @(
     # ── Remote Access ─────────────────────────────────────────────────────────
     @{ Id="screenconnect"; Group="Remote Access"; Name="ScreenConnect"
+       FileRx='(?i)ScreenConnect|ConnectWise Control'
        Rx='(?i)^(ScreenConnect|ConnectWise Control)\b'; SvcRx='(?i)^(ScreenConnect|ConnectWise Control) Client'; ProcRx='(?i)^ScreenConnect\.'
        Folders=@('%ProgramFiles(x86)%\ScreenConnect Client*', '%ProgramFiles%\ScreenConnect Client*') }
     @{ Id="remotepc"; Group="Remote Access"; Name="RemotePC (incl. RemotePC by IDrive)"
+       FileRx='(?i)RemotePC|^RPC(Suite|Service|PerformanceService|Attended|DesktopHost)'
        Rx='(?i)^RemotePC\b'; SvcRx='(?i)^(RemotePC|RPCService|RPCWinService)'; ProcRx='(?i)^(RemotePC|RPCSuite|RPCService|RPCPerformanceService)'
        Folders=@('%ProgramFiles(x86)%\RemotePC', '%ProgramFiles%\RemotePC') }
     @{ Id="zohoassist"; Group="Remote Access"; Name="Zoho Assist"
+       FileRx='(?i)Zoho ?Assist|ZohoURS|Zoho ?Meeting|ZA_Connect|ZAService|Zoho Remote'
        Rx='(?i)^Zoho (Assist|Meeting|URS|Unattended)'; SvcRx='(?i)^(Zoho ?(Assist|URS|Meeting))'; ProcRx='(?i)^(ZohoURS|ZohoMeeting|ZA_Connect|ZAService|ZohoAssist)'
        Folders=@('%ProgramFiles(x86)%\ZohoMeeting', '%ProgramFiles%\ZohoMeeting', '%ProgramFiles(x86)%\Zoho Assist', '%LOCALAPPDATA%\ZohoMeeting') }
     @{ Id="logmeinrescue"; Group="Remote Access"; Name="LogMeIn Rescue"
+       FileRx='(?i)LogMeIn Rescue|LMI_?Rescue|LMIGuardian|Rescue ?(Applet|Calling Card)'
        Rx='(?i)^LogMeIn Rescue'; SvcRx='(?i)(LMIRescue|LogMeIn Rescue)'; ProcRx='(?i)^(LMI_?Rescue|LMIGuardian|LogMeInRescue|Support-LogMeInRescue)'
        Folders=@('%ProgramFiles(x86)%\LogMeIn Rescue*', '%ProgramFiles%\LogMeIn Rescue*', '%ProgramData%\LogMeIn Rescue*', '%LOCALAPPDATA%\LogMeIn Rescue*') }
     @{ Id="rustdesk"; Group="Remote Access"; Name="RustDesk"
+       FileRx='(?i)RustDesk'; SignerRx='(?i)Purslane'
        Rx='(?i)^RustDesk'; SvcRx='(?i)^RustDesk'; ProcRx='(?i)^rustdesk'
        Folders=@('%ProgramFiles%\RustDesk', '%ProgramFiles(x86)%\RustDesk', '%APPDATA%\RustDesk') }
     @{ Id="datto"; Group="Remote Access"; Name="Datto RMM"
+       FileRx='(?i)Datto ?RMM|CentraStage|AEMAgent|CagService'; SignerRx='(?i)^(Datto|CentraStage)'
        Rx='(?i)^(Datto RMM|Datto Windows Agent|CentraStage|Autotask Endpoint Management)'; SvcRx='(?i)^(CagService|Datto RMM|CentraStage)'; ProcRx='(?i)^(CagService|AEMAgent)$'
        Folders=@('%ProgramFiles(x86)%\CentraStage', '%ProgramFiles%\CentraStage', '%ProgramData%\CentraStage') }
     @{ Id="anydesk"; Group="Remote Access"; Name="AnyDesk"
+       FileRx='(?i)AnyDesk'; SignerRx='(?i)AnyDesk Software|philandro'
        Rx='(?i)^AnyDesk'; SvcRx='(?i)^AnyDesk'; ProcRx='(?i)^AnyDesk'; SilentArgs="--silent"
        Folders=@('%ProgramFiles(x86)%\AnyDesk', '%ProgramFiles%\AnyDesk', '%ProgramData%\AnyDesk', '%APPDATA%\AnyDesk') }
     @{ Id="beyondtrust"; Group="Remote Access"; Name="BeyondTrust / Bomgar"
+       FileRx='(?i)bomgar|BeyondTrust Remote Support|Remote Support (Jump Client|Customer Client|Representative)'; SignerRx='(?i)Bomgar'
        Rx='(?i)^(Bomgar|BeyondTrust Remote Support|Remote Support Jump Client|BeyondTrust .*(Jump Client|Customer Client))'; SvcRx='(?i)^(bomgar|BeyondTrust Remote Support|Remote Support Jump Client)'; ProcRx='(?i)^bomgar'
        Folders=@('%ProgramData%\bomgar-scc-*', '%ProgramFiles(x86)%\Bomgar', '%ProgramFiles%\Bomgar', '%LOCALAPPDATA%\bomgar-scc-*') }
     @{ Id="ultraviewer"; Group="Remote Access"; Name="UltraViewer"
+       FileRx='(?i)UltraView(er)?'; SignerRx='(?i)DucFabulous'
        Rx='(?i)^UltraViewer'; SvcRx='(?i)^UltraView'; ProcRx='(?i)^UltraViewer'
        Folders=@('%ProgramFiles(x86)%\UltraViewer', '%ProgramFiles%\UltraViewer') }
     @{ Id="teamviewer"; Group="Remote Access"; Name="TeamViewer"; Optional=$true
+       FileRx='(?i)TeamViewer'; SignerRx='(?i)TeamViewer'
        Rx='(?i)^TeamViewer'; SvcRx='(?i)^TeamViewer'; ProcRx='(?i)^(TeamViewer|tv_w32|tv_x64)'; SilentArgs="/S"
        Folders=@('%ProgramFiles%\TeamViewer', '%ProgramFiles(x86)%\TeamViewer') }
     @{ Id="splashtop"; Group="Remote Access"; Name="Splashtop"; Optional=$true
+       FileRx='(?i)Splashtop'; SignerRx='(?i)Splashtop'
        Rx='(?i)^Splashtop'; SvcRx='(?i)^(Splashtop|SSUService|SRService)'; ProcRx='(?i)^(SRService|SRManager|SRAgent|SRFeature|SRUtility|strwinclt|Splashtop)'
        Folders=@('%ProgramFiles(x86)%\Splashtop', '%ProgramFiles%\Splashtop') }
     @{ Id="quickassist"; Group="Remote Access"; Name="Quick Assist"; Optional=$true
@@ -2768,28 +2788,36 @@ $Script:RemoveTargets = @(
        Appx=@('MicrosoftCorporationII.QuickAssist'); Capability='App.Support.QuickAssist~~~~0.0.1.0' }
     # ── Browsers ──────────────────────────────────────────────────────────────
     @{ Id="onelaunch"; Group="Browsers"; Name="OneLaunch"
+       FileRx='(?i)OneLaunch'; SignerRx='(?i)OneLaunch'
        Rx='(?i)^OneLaunch'; ProcRx='(?i)^onelaunch'; SilentArgs="--force-uninstall"
        Folders=@('%LOCALAPPDATA%\OneLaunch', '%ProgramFiles%\OneLaunch', '%ProgramFiles(x86)%\OneLaunch') }
     @{ Id="onestart"; Group="Browsers"; Name="OneStart"
+       FileRx='(?i)OneStart'; SignerRx='(?i)OneStart'
        Rx='(?i)^OneStart'; ProcRx='(?i)^OneStart'; SilentArgs="--force-uninstall"
        Folders=@('%LOCALAPPDATA%\OneStart.ai', '%LOCALAPPDATA%\OneStart', '%APPDATA%\OneStart') }
     @{ Id="wavebrowser"; Group="Browsers"; Name="Wave Browser"
+       FileRx='(?i)Wave ?Browser|Wavesor|SWUpdater'; SignerRx='(?i)Wavesor|Eightpoint Technologies'
        Rx='(?i)^(Wave ?Browser|Wavesor)'; ProcRx='(?i)^(wavebrowser|SWUpdater|Wavesor)'; SilentArgs="--force-uninstall"
        Folders=@('%LOCALAPPDATA%\WaveBrowser', '%LOCALAPPDATA%\Wavesor Software', '%ProgramFiles(x86)%\Wavesor Software', '%ProgramFiles%\WaveBrowser') }
     @{ Id="swiftsearch"; Group="Browsers"; Name="Swift Search"
+       FileRx='(?i)Swift ?Search'
        Rx='(?i)^Swift ?Search'; ProcRx='(?i)^SwiftSearch'
        Folders=@('%LOCALAPPDATA%\SwiftSearch', '%LOCALAPPDATA%\Swift Search', '%ProgramFiles(x86)%\SwiftSearch', '%ProgramFiles%\SwiftSearch') }
     @{ Id="shiftbrowser"; Group="Browsers"; Name="Shift Browser"
+       FileRx='(?i)^Shift( Browser)?$|Shift Browser|Redbrick'; SignerRx='(?i)Redbrick'
        Rx='(?i)^Shift( Browser)?(\s|$)'; ProcRx='(?i)^shift$'; SilentArgs="--force-uninstall"
        Folders=@('%LOCALAPPDATA%\Shift') }
     @{ Id="nortonbrowser"; Group="Browsers"; Name="Norton Browser"
+       FileRx='(?i)Norton ?(Secure ?|Private ?)?Browser'
        Rx='(?i)^Norton (Secure |Private )?Browser'; SvcRx='(?i)^Norton ?(Secure ?|Private ?)?Browser'; ProcRx='(?i)^Norton(Secure|Private)?Browser'; SilentArgs="--force-uninstall"
        Folders=@('%ProgramFiles%\Norton\Browser', '%ProgramFiles(x86)%\Norton\Browser', '%ProgramFiles%\Gen Digital\Browser', '%LOCALAPPDATA%\Norton\Browser') }
     # ── Other ─────────────────────────────────────────────────────────────────
     @{ Id="mcafeewebadvisor"; Group="Other"; Name="McAfee WebAdvisor"
+       FileRx='(?i)WebAdvisor|McAfee Web ?(Boost|Control)'
        Rx='(?i)^McAfee Web ?(Advisor|Boost|Control)'; SvcRx='(?i)^McAfee ?WebAdvisor'
        Folders=@('%ProgramFiles%\McAfee\WebAdvisor', '%ProgramFiles(x86)%\McAfee\WebAdvisor') }
     @{ Id="mcafeesecuresearch"; Group="Other"; Name="McAfee Secure Search"
+       FileRx='(?i)McAfee (Secure|Safe) ?Search|SecureSearch'
        Rx='(?i)^McAfee (Secure|Safe) ?Search|^McAfee Search'
        Folders=@('%ProgramFiles%\McAfee\SecureSearch', '%ProgramFiles(x86)%\McAfee\SecureSearch', '%ProgramFiles%\McAfee\McAfee Secure Search', '%ProgramFiles(x86)%\McAfee\McAfee Secure Search') }
 )
@@ -2803,7 +2831,7 @@ function Get-RemoveTaskEntries {
         [PSCustomObject]@{
             id          = "remove_$($t.Id)"
             name        = if ($opt) { "Remove $($t.Name) (Optional)" } else { "Remove $($t.Name)" }
-            description = "Uninstalls $($t.Name) with its own uninstaller; if that fails you can force remove it or take it out of startup" + $(if ($opt) { " (off by default)" } else { "" })
+            description = "Finds $($t.Name) even if renamed (product info and code signer) and uninstalls it with its own uninstaller; if that fails you can force remove it or take it out of startup" + $(if ($opt) { " (off by default)" } else { "" })
             group       = $t.Group
             tab         = "remove"
             optional    = $opt
@@ -3078,7 +3106,11 @@ function Remove-FolderHard([string]$Folder) {
 # ── Finding a target ──────────────────────────────────────────────────────────
 $Script:ArpCache  = $null; $Script:ArpCacheTime = [datetime]::MinValue
 $Script:SvcCache  = $null; $Script:SvcCacheTime = [datetime]::MinValue
-function Clear-RemoveCaches { $Script:ArpCache = $null; $Script:SvcCache = $null }
+function Clear-RemoveCaches([switch]$Deep) {
+    $Script:ArpCache = $null; $Script:SvcCache = $null
+    if ($Deep) { $Script:DeepHits = $null }   # next Find-RemoveTarget runs the full deep scan again
+}
+$Script:RemoveEvidence = @{}   # target id -> list of "what was found" lines (Write-RemoveEvidence)
 
 # Every Programs and Features entry (all hives, hidden ones included), cached
 # for 30 seconds so one scan of the Remove tab reads the registry once.
@@ -3112,6 +3144,7 @@ function Get-ArpEntries {
                 Kind                 = "Win32"
                 Name                 = $dn
                 Version              = "$($p.DisplayVersion)"
+                Publisher            = "$($p.Publisher)".Trim()
                 Scope                = $root.Scope
                 KeyPath              = $k.PSPath
                 UninstallString      = $us
@@ -3174,10 +3207,247 @@ function Resolve-TargetFolders($Target) {
     return ,$out
 }
 
+# ── Deep scan ─────────────────────────────────────────────────────────────────
+# Names and folders are easy to change, so the Remove tab also identifies
+# programs by what they are. Once per Remove tab scan it checks every .exe/.msi
+# in Program Files (both), ProgramData, all of C:\Users (every profile: AppData,
+# Downloads, Desktop, Temp...), C:\Windows\Temp and other top-level folders on
+# the system drive, plus every program that runs as a service, Run/RunOnce
+# entry, Startup folder item, scheduled task or running process, wherever
+# it lives. For each file it reads:
+#   - the version info built into the file (ProductName, FileDescription,
+#     OriginalFilename, InternalName), which stays the same when the file is
+#     renamed, and the file name itself, matched against the target's FileRx
+#   - the company that code-signed the file (and CompanyName), matched
+#     against SignerRx. SignerRx is only set for vendors that make nothing else.
+# Skipped: reparse points (no loops), cloud-only OneDrive files (reading them
+# would download them), Store app storage, browser profile caches, WinSxS.
+# Hits are cached until the next Remove tab scan; after a removal only the
+# cached hits are re-checked (Test-Path), so re-checks stay fast.
+$Script:DeepHits    = $null   # target id -> list of hits (Path, Why, Source, Signer)
+$Script:DeepSeen    = $null
+$Script:DeepChecked = 0
+$Script:DeepSkipRx  = '(?i)\\(WindowsApps|WinSxS|Package Cache|node_modules|\.git|\$Recycle\.Bin|System Volume Information)(\\|$)' +
+                      '|\\AppData\\Local\\(Packages|Microsoft\\Windows)(\\|$)' +
+                      '|\\(Google\\Chrome|Microsoft\\Edge|BraveSoftware\\Brave-Browser|Opera Software\\[^\\]+)\\User Data(\\|$)' +
+                      '|\\Mozilla\\Firefox\\Profiles(\\|$)'
+
+# Version info and signer of one file
+function Get-ExeInfo([string]$Path) {
+    $vi = $null
+    try { $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path) } catch {}
+    $signer = ""
+    try {
+        $c = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($Path)
+        $signer = if ($c.Subject -match 'O="?([^",]+)') { $Matches[1] } elseif ($c.Subject -match 'CN="?([^",]+)') { $Matches[1] } else { $c.Subject }
+    } catch {}
+    return [PSCustomObject]@{
+        Path         = $Path
+        FileName     = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+        Product      = "$($vi.ProductName)".Trim()
+        Description  = "$($vi.FileDescription)".Trim()
+        Company      = "$($vi.CompanyName)".Trim()
+        OriginalName = "$($vi.OriginalFilename)".Trim()
+        InternalName = "$($vi.InternalName)".Trim()
+        Signer       = $signer
+    }
+}
+
+# One combined pattern of every FileRx / SignerRx, so most files (which match
+# nothing) are ruled out with a few regex tests instead of one per target.
+$Script:DeepAnyRx = $null
+function Get-DeepAnyRx {
+    if (-not $Script:DeepAnyRx) {
+        $parts = foreach ($t in $Script:RemoveTargets) {
+            foreach ($rx in @($t.FileRx, $t.SignerRx)) { if ($rx) { "(?:" + ($rx -replace '^\(\?i\)', '') + ")" } }
+        }
+        $Script:DeepAnyRx = New-Object System.Text.RegularExpressions.Regex(($parts -join "|"),
+            ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::Compiled))
+    }
+    return $Script:DeepAnyRx
+}
+
+# Which targets a file belongs to, and why
+function Get-FileTargetMatch($Info) {
+    $any = Get-DeepAnyRx
+    $maybe = $false
+    foreach ($fld in "Product", "Description", "OriginalName", "InternalName", "FileName", "Signer", "Company") {
+        $v = $Info.$fld
+        if ($v -and $any.IsMatch($v)) { $maybe = $true; break }
+    }
+    if (-not $maybe) { return @() }
+    $out = @()
+    foreach ($t in $Script:RemoveTargets) {
+        $why = $null
+        if ($t.FileRx) {
+            foreach ($fld in "Product", "Description", "OriginalName", "InternalName", "FileName") {
+                $v = $Info.$fld
+                if ($v -and $v -match $t.FileRx) { $why = "$fld '$v'"; break }
+            }
+        }
+        if (-not $why -and $t.SignerRx) {
+            if ($Info.Signer -and $Info.Signer -match $t.SignerRx)       { $why = "signed by '$($Info.Signer)'" }
+            elseif ($Info.Company -and $Info.Company -match $t.SignerRx) { $why = "company '$($Info.Company)'" }
+        }
+        if ($why) { $out += [PSCustomObject]@{ Id = $t.Id; Why = $why } }
+    }
+    return $out
+}
+
+function Add-DeepFile([string]$Path, [string]$Source) {
+    if (-not $Path -or -not $Script:DeepSeen.Add($Path)) { return }
+    $Script:DeepChecked++
+    if ($Script:DeepChecked % 250 -eq 0) {
+        $lblStatus.Text = "Deep scan: $($Script:DeepChecked) programs checked..."
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+    $info = if ($Path -match '(?i)\.msi$') {
+        [PSCustomObject]@{ Path = $Path; FileName = [System.IO.Path]::GetFileNameWithoutExtension($Path); Product = ""; Description = ""
+                           Company = ""; OriginalName = ""; InternalName = ""; Signer = "" }
+    } else { Get-ExeInfo $Path }
+    foreach ($m in (Get-FileTargetMatch $info)) {
+        $Script:DeepHits[$m.Id].Add([PSCustomObject]@{ Path = $Path; Why = $m.Why; Source = $Source; Signer = $info.Signer })
+    }
+}
+
+function Invoke-DeepScan {
+    $Script:DeepHits = @{}
+    foreach ($t in $Script:RemoveTargets) { $Script:DeepHits[$t.Id] = [System.Collections.Generic.List[PSCustomObject]]::new() }
+    $Script:DeepSeen    = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $Script:DeepChecked = 0
+    $started = Get-Date
+    $lblStatus.Text = "Deep scan: looking through program files..."; $lblStatus.ForeColor = $clrWarn
+    if ($txtOutput) {
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("Deep scan: checking every program file on $env:SystemDrive outside Windows, plus services, startup items, scheduled tasks and running programs...`r`n")
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    # 1. Files
+    $pf   = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $roots = @($pf, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:SystemDrive\Users", "$env:SystemRoot\Temp")
+    $skipTop = @("Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users", "`$Recycle.Bin", "System Volume Information",
+                 "Recovery", "PerfLogs", "Config.Msi", "Documents and Settings", "`$WinREAgent", "`$Windows.~BT", "`$Windows.~WS", "OneDriveTemp")
+    try {
+        $sysRoot = New-Object System.IO.DirectoryInfo("$env:SystemDrive\")
+        foreach ($d in $sysRoot.GetDirectories()) {
+            if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($skipTop -notcontains $d.Name) { $roots += $d.FullName }
+        }
+        foreach ($f in $sysRoot.GetFiles()) { if ($f.Extension -match '(?i)^\.(exe|msi)$') { Add-DeepFile $f.FullName "file" } }
+    } catch {}
+
+    $cloudOnly = 0x1000 -bor 0x40000 -bor 0x400000   # Offline, RecallOnOpen, RecallOnDataAccess
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    foreach ($r in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+        if ([System.IO.Directory]::Exists($r)) { $stack.Push(@($r, 0)) }
+    }
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop(); $dir = $item[0]; $depth = $item[1]
+        if ($dir -match $Script:DeepSkipRx) { continue }
+        $di = New-Object System.IO.DirectoryInfo($dir)
+        try {
+            foreach ($f in $di.EnumerateFiles()) {
+                if ($f.Extension -notmatch '(?i)^\.(exe|msi)$') { continue }
+                if ([int]$f.Attributes -band $cloudOnly) { continue }
+                Add-DeepFile $f.FullName "file"
+            }
+        } catch {}
+        if ($depth -ge 12) { continue }
+        try {
+            foreach ($sd in $di.EnumerateDirectories()) {
+                if ($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                $stack.Push(@($sd.FullName, ($depth + 1)))
+            }
+        } catch {}
+    }
+
+    # 2. Everything that runs, wherever its program file is (including Windows)
+    $lblStatus.Text = "Deep scan: checking services, startup items, tasks and running programs..."
+    [System.Windows.Forms.Application]::DoEvents()
+    foreach ($s in (Get-ServiceList)) {
+        $exe = Get-CommandExePath "$($s.PathName)"
+        if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { Add-DeepFile $exe "service $($s.Name)" }
+    }
+    $runKeys = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                 "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce")
+    foreach ($h in (Get-LoadedUserHiveRoots)) {
+        $runKeys += @("$h\Software\Microsoft\Windows\CurrentVersion\Run", "$h\Software\Microsoft\Windows\CurrentVersion\RunOnce")
+    }
+    foreach ($rk in $runKeys) {
+        $key = Get-Item -LiteralPath $rk -ErrorAction SilentlyContinue
+        if (-not $key) { continue }
+        foreach ($vn in @($key.GetValueNames())) {
+            $exe = Get-CommandExePath "$($key.GetValue($vn))"
+            if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { Add-DeepFile $exe "startup entry '$vn'" }
+        }
+    }
+    $startupDirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    foreach ($prof in Get-UserProfilePaths) { $startupDirs += "$prof\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" }
+    foreach ($sd in $startupDirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $sd -Filter *.lnk -File -Force -ErrorAction SilentlyContinue)) {
+            $exe = Get-ShortcutTarget $f.FullName
+            if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { Add-DeepFile $exe "Startup folder item $($f.Name)" }
+        }
+    }
+    try {
+        foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) {
+            foreach ($a in @($t.Actions)) {
+                if (-not $a.Execute) { continue }
+                $exe = Get-CommandExePath "$($a.Execute)"
+                if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) { Add-DeepFile $exe "scheduled task $($t.TaskPath)$($t.TaskName)" }
+            }
+        }
+    } catch {}
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $path = $null; try { $path = $p.Path } catch {}
+        if ($path) { Add-DeepFile $path "running process $($p.Name) (PID $($p.Id))" }
+    }
+
+    $secs = [math]::Round(((Get-Date) - $started).TotalSeconds)
+    if ($txtOutput) {
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("Deep scan: checked $($Script:DeepChecked) program files in $secs s.`r`n")
+    }
+    Write-Log "Deep scan: $($Script:DeepChecked) files in $secs s"
+}
+
+function Get-DeepScanHits {
+    if ($null -eq $Script:DeepHits) { Invoke-DeepScan }
+    return $Script:DeepHits
+}
+
+# Lists everything found for each app after a Remove tab scan
+function Write-RemoveEvidence {
+    if (-not $txtOutput) { return }
+    $found = @($Script:RemoveTargets | Where-Object { $Script:RemoveEvidence[$_.Id] -and $Script:RemoveEvidence[$_.Id].Count -gt 0 })
+    if ($found.Count -eq 0) {
+        $txtOutput.SelectionColor = $clrSuccess
+        $txtOutput.AppendText("None of the listed apps were found.`r`n")
+        return
+    }
+    $txtOutput.SelectionColor = $clrWarn
+    $txtOutput.AppendText("`r`nWhat was found:`r`n")
+    foreach ($t in $found) {
+        $ev = @($Script:RemoveEvidence[$t.Id])
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("  $($t.Name):`r`n")
+        $txtOutput.SelectionColor = $clrText
+        foreach ($line in ($ev | Select-Object -First 12)) { $txtOutput.AppendText("    - $line`r`n") }
+        if ($ev.Count -gt 12) { $txtOutput.AppendText("    ... and $($ev.Count - 12) more (see the log)`r`n") }
+        foreach ($line in $ev) { Write-Log "Remove scan [$($t.Id)]: $line" }
+    }
+    $txtOutput.ScrollToCaret()
+}
+
 function Find-RemoveTarget($Target) {
-    $r = [PSCustomObject]@{ Entries = @(); Services = @(); Appx = @(); Capability = $false
-                            Folders = @(); ProgramFolders = @(); Found = $false; Summary = "" }
-    if ($Target.Rx) { $r.Entries = @(Get-ArpEntries | Where-Object { $_.Name -match $Target.Rx }) }
+    $r = [PSCustomObject]@{ Entries = @(); Services = @(); Appx = @(); Capability = $false; Files = @()
+                            Folders = @(); ProgramFolders = @(); Found = $false; Summary = ""; Evidence = @() }
+    # Programs and Features: by name, by product name anywhere in the name, or by publisher
+    $r.Entries = @(Get-ArpEntries | Where-Object {
+        ($Target.Rx -and $_.Name -match $Target.Rx) -or ($Target.FileRx -and $_.Name -match $Target.FileRx) -or
+        ($Target.SignerRx -and $_.Publisher -and $_.Publisher -match $Target.SignerRx)
+    })
     if ($Target.SvcRx) { $r.Services = @(Get-ServiceList | Where-Object { $_.Name -match $Target.SvcRx -or $_.DisplayName -match $Target.SvcRx }) }
     foreach ($n in @($Target.Appx)) {
         if ($n) { $r.Appx += @(Get-AppxPackage -AllUsers -Name $n -ErrorAction SilentlyContinue) }
@@ -3191,6 +3461,15 @@ function Find-RemoveTarget($Target) {
     $r.ProgramFolders = @($r.Folders | Where-Object {
         @(Get-ChildItem -LiteralPath $_ -Filter *.exe -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
     })
+    # Deep scan: program files identified by version info / signer, anywhere
+    $deep = Get-DeepScanHits
+    $byPath = [ordered]@{}
+    foreach ($h in @($deep[$Target.Id])) {
+        if (-not (Test-Path -LiteralPath $h.Path -PathType Leaf)) { continue }
+        if ($byPath.Contains($h.Path)) { if ($h.Source -ne "file") { $byPath[$h.Path].Sources += $h.Source }; continue }
+        $byPath[$h.Path] = [PSCustomObject]@{ Path = $h.Path; Why = $h.Why; Signer = $h.Signer; Sources = @($h.Source | Where-Object { $_ -ne "file" }) }
+    }
+    $r.Files = @($byPath.Values)
 
     $parts = @()
     if ($r.Entries.Count)  { $e = $r.Entries[0]; $parts += "$($e.Name) $($e.Version)".Trim() + $(if ($r.Entries.Count -gt 1) { " (+$($r.Entries.Count - 1) more)" } else { "" }) }
@@ -3198,8 +3477,23 @@ function Find-RemoveTarget($Target) {
     if ($r.Appx.Count)     { $parts += "Store app" }
     if ($r.Capability)     { $parts += "Windows feature" }
     if ($r.ProgramFolders.Count -and -not $r.Entries.Count) { $parts += "folder $($r.ProgramFolders[0])" }
+    if ($r.Files.Count -and -not $r.Entries.Count -and -not $r.ProgramFolders.Count) {
+        $parts += "file $($r.Files[0].Path)" + $(if ($r.Files.Count -gt 1) { " (+$($r.Files.Count - 1) more)" } else { "" })
+    }
     $r.Found   = $parts.Count -gt 0
     $r.Summary = $parts -join "; "
+
+    $ev = @()
+    foreach ($e in $r.Entries)  { $ev += "Installed app: $($e.Name) $($e.Version) ($($e.Scope))" }
+    foreach ($sv in $r.Services) { $ev += "Service: $($sv.DisplayName) [$($sv.Name)] $($sv.PathName)" }
+    foreach ($p in $r.Appx)     { $ev += "Store app: $($p.PackageFullName)" }
+    if ($r.Capability)          { $ev += "Windows feature: $($Target.Capability)" }
+    foreach ($fd in $r.ProgramFolders) { $ev += "Program folder: $fd" }
+    foreach ($fi in $r.Files) {
+        $how = if ($fi.Sources.Count) { "; " + (($fi.Sources | Select-Object -Unique) -join "; ") } else { "" }
+        $ev += "File: $($fi.Path) ($($fi.Why)$how)"
+    }
+    $r.Evidence = $ev
     return $r
 }
 
@@ -3216,17 +3510,30 @@ function Scan-RemoveTarget([string]$Id) {
     if (-not $t) { return "error" }
     $f = Find-RemoveTarget $t
     $Script:RemoveFound[$Id] = $f.Summary
+    $Script:RemoveEvidence[$Id] = $f.Evidence
     if ($f.Found) { return "applied" } else { return "not-applied" }
 }
 
-function Stop-TargetProcesses($Target, [string[]]$Folders) {
+function Stop-TargetProcesses($Target, [string[]]$Folders, [string[]]$Files = @()) {
     foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
         if ($p.Id -eq $PID) { continue }
         $hit = ($Target.ProcRx -and $p.Name -match $Target.ProcRx)
-        if (-not $hit -and $Folders) { $path = $null; try { $path = $p.Path } catch {}; $hit = ($path -and (Test-PathInFolders $path $Folders)) }
+        if (-not $hit) {
+            $path = $null; try { $path = $p.Path } catch {}
+            $hit = ($path -and ((Test-PathInFolders $path $Folders) -or ($Files -contains $path)))
+        }
         if (-not $hit) { continue }
         try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; Write-RemoveLine "Closed $($p.Name).exe" $clrSubtext } catch {}
     }
+}
+
+# True when a command line / path refers to one of the folders or files
+function Test-RefersToTarget([string]$Text, [string[]]$Folders, [string[]]$Files) {
+    if (-not $Text) { return $false }
+    if (Test-PathInFolders $Text $Folders) { return $true }
+    $t = [Environment]::ExpandEnvironmentVariables($Text).ToLowerInvariant()
+    foreach ($f in @($Files)) { if ($f -and $t.Contains($f.ToLowerInvariant())) { return $true } }
+    return $false
 }
 
 # ── Uninstall (Apply) ─────────────────────────────────────────────────────────
@@ -3237,7 +3544,7 @@ function Invoke-RemoveTarget([string]$Id) {
     if (-not $f.Found) { Write-RemoveLine "$($t.Name) was not found; nothing to remove." $clrSubtext; return "success" }
     Write-RemoveLine "Found: $($f.Summary)" $clrSubtext
     $folders = Get-TargetFolders $t $f
-    Stop-TargetProcesses $t $folders
+    Stop-TargetProcesses $t $folders @($f.Files | ForEach-Object { $_.Path })
 
     foreach ($e in $f.Entries) {
         if (-not (Test-Path -LiteralPath $e.KeyPath)) { continue }   # already removed along with another entry
@@ -3265,6 +3572,7 @@ function Invoke-RemoveTarget([string]$Id) {
     $after = Find-RemoveTarget $t
     if (-not $after.Found) { Write-RemoveLine "$($t.Name) removed." $clrSuccess; return "success" }
     Write-RemoveLine "ERROR: $($t.Name) is still on this PC ($($after.Summary))."
+    foreach ($line in ($after.Evidence | Select-Object -First 8)) { Write-RemoveLine "    - $line" $clrSubtext }
     return "error"
 }
 
@@ -3274,7 +3582,7 @@ function Invoke-RemoveTarget([string]$Id) {
 # their name matches the target's Rx or they run something in its folders.
 # Services matching SvcRx or running from its folders are deleted with
 # -DeleteServices (force remove), otherwise stopped and set to Manual.
-function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServices) {
+function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServices, [string[]]$Files = @()) {
     $rx = $Target.Rx
     $n = 0
 
@@ -3289,7 +3597,7 @@ function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServic
         foreach ($vn in @($key.GetValueNames())) {
             if (-not $vn) { continue }
             $data = "$($key.GetValue($vn))"
-            if (-not (($rx -and $vn -match $rx) -or (Test-PathInFolders $data $Folders))) { continue }
+            if (-not (($rx -and $vn -match $rx) -or (Test-RefersToTarget $data $Folders $Files))) { continue }
             try {
                 Remove-ItemProperty -LiteralPath $rk -Name $vn -Force -ErrorAction Stop
                 # Settings > Apps > Startup keeps an on/off flag per value; drop it too
@@ -3307,7 +3615,7 @@ function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServic
         foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -Force -ErrorAction SilentlyContinue)) {
             if ($f.Name -eq "desktop.ini") { continue }
             $target = if ($f.Extension -eq ".lnk") { Get-ShortcutTarget $f.FullName } else { $f.FullName }
-            if (-not (($rx -and $f.BaseName -match $rx) -or (Test-PathInFolders $target $Folders))) { continue }
+            if (-not (($rx -and $f.BaseName -match $rx) -or (Test-RefersToTarget $target $Folders $Files))) { continue }
             try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; Write-RemoveLine "Removed Startup folder item $($f.FullName)"; $n++ }
             catch { Write-RemoveLine "ERROR: Could not remove $($f.FullName): $($_.Exception.Message)" }
         }
@@ -3317,7 +3625,7 @@ function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServic
         foreach ($t in @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike "\Microsoft\*" })) {
             $hit = ($rx -and $t.TaskName -match $rx)
             foreach ($a in @($t.Actions)) {
-                if ((Test-PathInFolders "$($a.Execute)" $Folders) -or (Test-PathInFolders "$($a.Arguments)" $Folders)) { $hit = $true }
+                if ((Test-RefersToTarget "$($a.Execute)" $Folders $Files) -or (Test-RefersToTarget "$($a.Arguments)" $Folders $Files)) { $hit = $true }
             }
             if (-not $hit) { continue }
             try {
@@ -3329,7 +3637,7 @@ function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServic
 
     $svcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
         ($Target.SvcRx -and ($_.Name -match $Target.SvcRx -or $_.DisplayName -match $Target.SvcRx)) -or
-        (Test-PathInFolders "$($_.PathName)" $Folders)
+        (Test-RefersToTarget "$($_.PathName)" $Folders $Files)
     })
     foreach ($svc in $svcs) {
         if ($DeleteServices) {
@@ -3357,7 +3665,7 @@ function Remove-TargetFromStartup([string]$Id) {
     [System.Windows.Forms.Application]::DoEvents()
     Clear-RemoveCaches
     $f = Find-RemoveTarget $t
-    $null = Remove-TargetStartup $t (Get-TargetFolders $t $f)
+    $null = Remove-TargetStartup $t (Get-TargetFolders $t $f) -Files @($f.Files | ForEach-Object { $_.Path })
     return "success"
 }
 
@@ -3375,8 +3683,9 @@ function Remove-TargetForcibly([string]$Id) {
         Write-RemoveLine "No program folder found (or it is in a protected location); its entries and startup items are still removed." $clrWarn
     }
 
-    Stop-TargetProcesses $t $folders
-    $null = Remove-TargetStartup $t $folders -DeleteServices
+    $files = @($f.Files | ForEach-Object { $_.Path })
+    Stop-TargetProcesses $t $folders $files
+    $null = Remove-TargetStartup $t $folders -DeleteServices -Files $files
 
     # Start menu and desktop shortcuts, for every profile
     $menuRoots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs")
@@ -3389,7 +3698,7 @@ function Remove-TargetForcibly([string]$Id) {
         $recurse = $menuRoots -contains $r
         foreach ($l in @(Get-ChildItem -LiteralPath $r -Filter *.lnk -File -Recurse:$recurse -Force -ErrorAction SilentlyContinue)) {
             $target = Get-ShortcutTarget $l.FullName
-            if (-not (($t.Rx -and $l.BaseName -match $t.Rx) -or (Test-PathInFolders $target $folders))) { continue }
+            if (-not (($t.Rx -and $l.BaseName -match $t.Rx) -or (Test-RefersToTarget $target $folders $files))) { continue }
             try { Remove-Item -LiteralPath $l.FullName -Force -ErrorAction Stop; Write-RemoveLine "Removed shortcut $($l.FullName)" } catch {}
             $parent = Split-Path -Parent $l.FullName
             if ($recurse -and $parent -ne $r -and -not (Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)) {
@@ -3420,6 +3729,23 @@ function Remove-TargetForcibly([string]$Id) {
     $folderFail = $false
     foreach ($folder in $folders) { if (-not (Remove-FolderHard $folder)) { $folderFail = $true } }
 
+    # Copies found by the deep scan outside those folders (renamed or
+    # portable copies, installers in Downloads...). Only the file itself is
+    # deleted, never the folder it sits in. Files signed by Microsoft are
+    # left alone.
+    foreach ($fi in $f.Files) {
+        if (-not (Test-Path -LiteralPath $fi.Path -PathType Leaf)) { continue }
+        if ($fi.Signer -match '(?i)^Microsoft') { Write-RemoveLine "Left $($fi.Path) alone (signed by Microsoft)." $clrWarn; continue }
+        try { Remove-Item -LiteralPath $fi.Path -Force -ErrorAction Stop; Write-RemoveLine "Deleted $($fi.Path)" }
+        catch {
+            try {
+                Initialize-NativeFileHelper
+                if ([ACT.NativeFile]::MoveFileEx($fi.Path, $null, 4)) { Write-RemoveLine "$($fi.Path) is in use; it will be deleted at the next restart." $clrWarn }
+                else { Write-RemoveLine "ERROR: Could not delete $($fi.Path)"; $folderFail = $true }
+            } catch { Write-RemoveLine "ERROR: Could not delete $($fi.Path): $($_.Exception.Message)"; $folderFail = $true }
+        }
+    }
+
     foreach ($e in $f.Entries) {
         if (-not (Test-Path -LiteralPath $e.KeyPath)) { continue }
         try { Remove-Item -LiteralPath $e.KeyPath -Recurse -Force -ErrorAction Stop; Write-RemoveLine "Removed Programs and Features entry '$($e.Name)'." }
@@ -3436,6 +3762,7 @@ function Remove-TargetForcibly([string]$Id) {
         return "success"
     }
     Write-RemoveLine "ERROR: $($t.Name) is still partly on this PC ($($after.Summary))."
+    foreach ($line in ($after.Evidence | Select-Object -First 8)) { Write-RemoveLine "    - $line" $clrSubtext }
     return "error"
 }
 
@@ -4553,7 +4880,7 @@ function Invoke-ScanAll {
     # keeps slow winget checks for Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
-    if ($Tabs -contains "remove") { Clear-RemoveCaches }   # read installed apps fresh once per scan
+    if ($Tabs -contains "remove") { Clear-RemoveCaches -Deep }   # fresh installed-app read and deep scan once per scan
     $directHkcu = Test-HkcuDirectRead
 
     # Split tasks into two explicit groups instead of running everything
@@ -4656,6 +4983,8 @@ function Invoke-ScanAll {
 
     # Sync group checkboxes from item checkbox states (already set by Update-CardUI above)
     foreach ($gn in $GroupControls.Keys) { Sync-GroupCheckboxFromItems -GroupName $gn }
+
+    if ($Tabs -contains "remove") { Write-RemoveEvidence }
 
     Save-State $State
     return [PSCustomObject]@{ Applied = $counts.Applied; Pending = $counts.Pending; Errors = $counts.Errors }
