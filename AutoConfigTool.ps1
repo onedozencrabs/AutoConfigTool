@@ -2222,6 +2222,92 @@ function Revert_delete_temp_files {
     return "success"
 }
 
+# ── Enable Volume Shadow Copy + Daily Snapshots ───────────────────────────────
+# Sets the VSS service to Automatic and starts it, turns on System Protection
+# for C:, and registers SYSTEM scheduled tasks:
+#   VSS-Task-Daily       10:00 PM  daily restore point (System Restore)
+#   VSS-Task-Daily-<X>   10:05 PM  daily shadow copy of drive X: (one per drive)
+# Both tasks run once right away. WMIC is gone from current Windows 11, so the
+# tasks run PowerShell (Checkpoint-Computer / Win32_ShadowCopy.Create) instead.
+# Revert removes the tasks and sets VSS back to Manual (the Windows default);
+# System Protection and existing restore points/shadow copies are left alone.
+$Script:VssDrives         = @("C")          # drive letters that get a daily shadow copy task
+$Script:VssRestoreTask    = "VSS-Task-Daily"
+$Script:VssRestoreTime    = "10:00pm"
+$Script:VssShadowTime     = "10:05pm"
+function Get-VssDriveTaskName([string]$Letter) { return "VSS-Task-Daily-$Letter" }
+function New-VssTaskAction([string]$Command) {
+    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+    return New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc"
+}
+function Scan_enable_vss {
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction Stop
+        if ($svc.StartMode -ne "Auto") { return "not-applied" }
+        $names = @($Script:VssRestoreTask) + @($Script:VssDrives | ForEach-Object { Get-VssDriveTaskName $_ })
+        foreach ($n in $names) {
+            if (-not (Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue)) { return "not-applied" }
+        }
+        return "applied"
+    } catch { return "error" }
+}
+function Apply_enable_vss {
+    $ok = $true
+    try {
+        Set-Service -Name VSS -StartupType Automatic -ErrorAction Stop
+        Start-Service -Name VSS -ErrorAction Stop
+        Write-Host "Volume Shadow Copy service set to Automatic and started."
+    } catch { Write-Host "ERROR: Could not configure the VSS service: $($_.Exception.Message)"; return "error" }
+
+    try {
+        Enable-ComputerRestore -Drive "$($env:SystemDrive)\" -ErrorAction Stop
+        Write-Host "System Protection turned on for $($env:SystemDrive)."
+    } catch { Write-Host "ERROR: Could not turn on System Protection: $($_.Exception.Message)"; $ok = $false }
+
+    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $tasks = @()
+    $tasks += [PSCustomObject]@{
+        Name = $Script:VssRestoreTask; At = $Script:VssRestoreTime
+        Cmd  = "Checkpoint-Computer -Description ('SystemRestore-' + (Get-Date -Format 'yyyy-MM-dd')) -RestorePointType MODIFY_SETTINGS"
+        Desc = "AutoConfigTool: daily System Restore point"
+    }
+    foreach ($d in $Script:VssDrives) {
+        $tasks += [PSCustomObject]@{
+            Name = (Get-VssDriveTaskName $d); At = $Script:VssShadowTime
+            Cmd  = "Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = '$($d):\'; Context = 'ClientAccessible' }"
+            Desc = "AutoConfigTool: daily shadow copy of $($d):"
+        }
+    }
+    foreach ($t in $tasks) {
+        try {
+            Register-ScheduledTask -TaskName $t.Name -Description $t.Desc -Trigger (New-ScheduledTaskTrigger -Daily -At $t.At) `
+                -Action (New-VssTaskAction $t.Cmd) -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName $t.Name -ErrorAction Stop
+            Write-Host "Scheduled task $($t.Name) created (daily at $($t.At)) and started once now."
+        } catch { Write-Host "ERROR: Could not create task $($t.Name): $($_.Exception.Message)"; $ok = $false }
+    }
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_enable_vss {
+    $ok = $true
+    $names = @($Script:VssRestoreTask) + @($Script:VssDrives | ForEach-Object { Get-VssDriveTaskName $_ })
+    foreach ($n in $names) {
+        try {
+            if (Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction Stop
+                Write-Host "Scheduled task $n removed."
+            }
+        } catch { Write-Host "ERROR: Could not remove task $($n): $($_.Exception.Message)"; $ok = $false }
+    }
+    try {
+        Set-Service -Name VSS -StartupType Manual -ErrorAction Stop
+        Write-Host "Volume Shadow Copy service set back to Manual. System Protection and existing restore points were left as they are."
+    } catch { Write-Host "ERROR: Could not set the VSS service to Manual: $($_.Exception.Message)"; $ok = $false }
+    if ($ok) { return "success" } else { return "error" }
+}
+
 # =============================================================================
 # LEGACY POLICY CLEANUP  --  PERMANENT, DO NOT REMOVE
 # Bug fix for older versions of this tool, which wrote Windows Group Policy
@@ -2358,6 +2444,8 @@ function Get-TaskList {
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy"; tab="optimize" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
+        # ── Backup ────────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="enable_vss";                 name="Enable Volume Shadow Copy (C:)";       description="Sets VSS to Automatic, turns on System Protection for C:, and adds SYSTEM tasks for a daily restore point (10:00 PM) and a daily C: shadow copy (10:05 PM). Both run once right away"; group="Backup"; tab="optimize" },
         # ── Cleanup ───────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="delete_temp_files";          name="Delete Temp Files";                    description="Deletes everything in the signed-in user's %TEMP% folder. Files in use are skipped. Runs each time it is checked and applied"; group="Cleanup"; noScan=$true; badge="Runs when applied (no scan)"; tab="optimize" },
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
