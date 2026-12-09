@@ -893,6 +893,14 @@ $Script:AppDetection = @{
         Names = @('^LibreOffice \d+(\.\d+)*$')
         UninstallArgs = "/qn"   # MSI install; Uninstall-FromArp runs msiexec /x /qn
     }
+    "MIDIOX.DesktopRestore" = @{
+        # Not in winget: installed from midiox.com (see Apply_install_desktop_restore).
+        # Scan with -SkipWinget, since winget has no package to look up.
+        Exes  = @()
+        AppPaths = @()
+        Names = @('^Desktop Restore')
+        UninstallArgs = "/qn"   # MSI inside the installer; msiexec /x /qn
+    }
 }
 
 # Profile folder of the signed-in user (not the elevated admin account).
@@ -1052,7 +1060,7 @@ function Uninstall-FromArp {
         $until = (Get-Date).AddSeconds(2)
         while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
     }
-    "$DisplayName is still installed after its uninstaller ran -- trying winget instead."
+    "$DisplayName is still installed after its uninstaller ran."
     return "error"
 }
 
@@ -1677,6 +1685,74 @@ function Revert_notepad_classic {
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
 function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
+
+# ── Install Desktop Restore (optional, from midiox.com) ───────────────────────
+# Saves and restores desktop icon positions (right-click the desktop). It is
+# not in winget, so the installer is downloaded from the vendor each time.
+# The installer is the same dual x86/x64 bootstrapper MIDI-OX uses, whose
+# silent switches are /auto /args="/quiet /norestart". If that ever stops
+# being silent the setup window just shows and the user can click through;
+# the result is checked afterwards either way.
+$Script:DesktopRestoreUrl = "https://www.midiox.com/zip/DesktopRestoreInstall.exe"
+
+function Scan_install_desktop_restore {
+    if (Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget) { return "applied" } else { return "not-applied" }
+}
+function Apply_install_desktop_restore {
+    Write-Host "Installing Desktop Restore..."
+    $where = Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget
+    if ($where) { "Desktop Restore is already installed ($where) -- skipping install."; return "success" }
+
+    $file = Join-Path $env:TEMP "DesktopRestoreInstall_$([System.IO.Path]::GetRandomFileName()).exe"
+    try {
+        "Downloading $($Script:DesktopRestoreUrl)..."
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add("User-Agent", "AutoConfigTool")
+        try { $wc.DownloadFile($Script:DesktopRestoreUrl, $file) } finally { $wc.Dispose() }
+
+        # Refuse a file whose signature is present but broken (tampered or
+        # corrupted download). Unsigned is allowed: the vendor may not sign.
+        $sig = Get-AuthenticodeSignature -LiteralPath $file
+        if ($sig.Status -eq "Valid") { "Signed by: $($sig.SignerCertificate.Subject)" }
+        elseif ($sig.Status -ne "NotSigned") {
+            "ERROR: The downloaded installer's signature is invalid ($($sig.Status)). Not running it."
+            return "error"
+        }
+
+        "Running the installer silently..."
+        $p = Start-Process -FilePath $file -ArgumentList '/auto /args="/quiet /norestart"' -PassThru -ErrorAction Stop
+        while (-not $p.HasExited) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+        "Installer exited with code $($p.ExitCode)."
+
+        $where = Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget
+        if ($where) { "Desktop Restore installed ($where)."; return "success" }
+        "ERROR: Desktop Restore was not found after the installer finished."
+        "  Try running $($Script:DesktopRestoreUrl) by hand."
+        return "error"
+    } catch {
+        "ERROR: Desktop Restore install failed: $($_.Exception.Message)"
+        return "error"
+    } finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+function Revert_install_desktop_restore {
+    Write-Host "Uninstalling Desktop Restore..."
+    if (-not (Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget)) {
+        "Desktop Restore is not installed -- nothing to remove."
+        return "success"
+    }
+    $result = "error"
+    foreach ($line in @(Uninstall-FromArp "MIDIOX.DesktopRestore" "Desktop Restore")) {
+        if ("$line" -in "success","error") { $result = "$line" } else { $line }
+    }
+    if ($result -ne "success") { "ERROR: Desktop Restore could not be removed. Uninstall it from Settings > Apps." }
+    return $result
+}
 
 # ── Install LibreOffice (optional: not checked by Recommended) ────────────────
 function Scan_install_libreoffice {
@@ -2596,6 +2672,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
+        [PSCustomObject]@{ id="install_desktop_restore"; name="Install Desktop Restore (Optional)";    description="Installs Desktop Restore from midiox.com, which saves and restores desktop icon positions from the desktop right-click menu (off by default)"; group="Software"; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
