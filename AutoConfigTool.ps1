@@ -2703,7 +2703,7 @@ function Remove-LegacyPolicyValues {
 #   - known program folders (Folders) that still contain an .exe, in Program
 #     Files, ProgramData, and every user's AppData (%LOCALAPPDATA% and
 #     %APPDATA% are expanded for every profile on the PC)
-#   - the deep scan (see Invoke-DeepScan): every program file on the system
+#   - the deep scan (Deep Scan button; see Invoke-DeepScan): every program file on the system
 #     drive outside Windows, and every program that runs as a service,
 #     startup item, scheduled task or process, identified by its built-in
 #     product info (FileRx) and code signer (SignerRx), so renamed or
@@ -3108,7 +3108,7 @@ $Script:ArpCache  = $null; $Script:ArpCacheTime = [datetime]::MinValue
 $Script:SvcCache  = $null; $Script:SvcCacheTime = [datetime]::MinValue
 function Clear-RemoveCaches([switch]$Deep) {
     $Script:ArpCache = $null; $Script:SvcCache = $null
-    if ($Deep) { $Script:DeepHits = $null }   # next Find-RemoveTarget runs the full deep scan again
+    if ($Deep) { $Script:DeepHits = $null }   # forget deep scan hits (nothing calls this today; Deep Scan replaces them)
 }
 $Script:RemoveEvidence = @{}   # target id -> list of "what was found" lines (Write-RemoveEvidence)
 
@@ -3222,9 +3222,12 @@ function Resolve-TargetFolders($Target) {
 #     against SignerRx. SignerRx is only set for vendors that make nothing else.
 # Skipped: reparse points (no loops), cloud-only OneDrive files (reading them
 # would download them), Store app storage, browser profile caches, WinSxS.
-# Hits are cached until the next Remove tab scan; after a removal only the
-# cached hits are re-checked (Test-Path), so re-checks stay fast.
-$Script:DeepHits    = $null   # target id -> list of hits (Path, Why, Source, Signer)
+# It takes minutes, so it only runs from the Deep Scan button (Remove tab
+# only); opening the tab or Scan System runs the quick checks alone. Hits are
+# kept until the next Deep Scan, and every later scan or removal re-checks
+# just those files (Test-Path), so they stay fast.
+$Script:DeepHits    = $null   # target id -> list of hits (Path, Why, Source, Signer); $null until Deep Scan runs
+$Script:DeepScanTime = $null
 $Script:DeepSeen    = $null
 $Script:DeepChecked = 0
 $Script:DeepSkipRx  = '(?i)\\(WindowsApps|WinSxS|Package Cache|node_modules|\.git|\$Recycle\.Bin|System Volume Information)(\\|$)' +
@@ -3410,10 +3413,12 @@ function Invoke-DeepScan {
         $txtOutput.AppendText("Deep scan: checked $($Script:DeepChecked) program files in $secs s.`r`n")
     }
     Write-Log "Deep scan: $($Script:DeepChecked) files in $secs s"
+    $Script:DeepScanTime = Get-Date
 }
 
+# Deep scan hits, or nothing before the first Deep Scan
 function Get-DeepScanHits {
-    if ($null -eq $Script:DeepHits) { Invoke-DeepScan }
+    if ($null -eq $Script:DeepHits) { return @{} }
     return $Script:DeepHits
 }
 
@@ -3421,6 +3426,12 @@ function Get-DeepScanHits {
 function Write-RemoveEvidence {
     if (-not $txtOutput) { return }
     $found = @($Script:RemoveTargets | Where-Object { $Script:RemoveEvidence[$_.Id] -and $Script:RemoveEvidence[$_.Id].Count -gt 0 })
+    $txtOutput.SelectionColor = $clrSubtext
+    if ($Script:DeepScanTime) {
+        $txtOutput.AppendText("Includes deep scan results from $($Script:DeepScanTime.ToString('h:mm tt')) (click Deep Scan to search again).`r`n")
+    } else {
+        $txtOutput.AppendText("Quick scan only. Click Deep Scan to also find renamed or hidden copies (takes a few minutes).`r`n")
+    }
     if ($found.Count -eq 0) {
         $txtOutput.SelectionColor = $clrSuccess
         $txtOutput.AppendText("None of the listed apps were found.`r`n")
@@ -4193,6 +4204,7 @@ function Select-TaskTab {
         $btn = $TabButtons[$td.Key]
         $pnl = $TabScroll[$td.Key]
         if ($td.Key -eq $Tab) {
+            if ($btnDeepScan) { $btnDeepScan.Visible = ($Tab -eq "remove"); $btnSelectAll.Visible = ($Tab -ne "remove") }
             $lblSubtitle.Text = if ($Tab -eq "remove") { "Checked = remove from this PC  " } else { "Checked = active on this system  " }
             $btn.BackColor = $clrAccent
             $btn.ForeColor = [System.Drawing.Color]::White
@@ -4407,6 +4419,10 @@ function New-ToolbarButton([string]$Text, [int]$X) {
 $btnCheckRecommended = New-ToolbarButton "Check Recommended" 0
 $btnSelectAll        = New-ToolbarButton "Check All"         126
 $btnSelectNone       = New-ToolbarButton "Uncheck All"       252
+# Remove tab only, in place of Check All (see Select-TaskTab)
+$btnDeepScan         = New-ToolbarButton "Deep Scan"         126
+$btnDeepScan.ForeColor = $clrWarn
+$btnDeepScan.Visible   = $false
 
 # ── RIGHT panel layout ────────────────────────────────────────────────────────
 $rightLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -4880,7 +4896,7 @@ function Invoke-ScanAll {
     # keeps slow winget checks for Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
-    if ($Tabs -contains "remove") { Clear-RemoveCaches -Deep }   # fresh installed-app read and deep scan once per scan
+    if ($Tabs -contains "remove") { Clear-RemoveCaches }   # fresh installed-app read; deep scan hits are kept until the next Deep Scan
     $directHkcu = Test-HkcuDirectRead
 
     # Split tasks into two explicit groups instead of running everything
@@ -5046,6 +5062,22 @@ function Set-ActiveTabChecks {
 $btnCheckRecommended.Add_Click({ Set-ActiveTabChecks -Checked $true -RecommendedOnly })
 $btnSelectAll.Add_Click({  Set-ActiveTabChecks -Checked $true  })
 $btnSelectNone.Add_Click({ Set-ActiveTabChecks -Checked $false })
+$btnDeepScan.Add_Click({
+    if ($Script:ScanBusy) { return }
+    $Script:ScanBusy = $true
+    $btnScan.Enabled = $false; $btnApply.Enabled = $false; $btnDeepScan.Enabled = $false; $btnDeepScan.Text = "Scanning..."
+    $txtOutput.Clear()
+    Invoke-DeepScan
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $false -Tabs @("remove")
+    $summary = "Deep scan complete: $($counts.Applied) app(s) found"
+    if ($counts.Errors -gt 0) { $summary += ", $($counts.Errors) errors" }
+    $lblStatus.Text = $summary; $lblStatus.ForeColor = if ($counts.Applied -gt 0) { $clrWarn } else { $clrSuccess }
+    $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("`r`n$summary`r`n"); $txtOutput.ScrollToCaret()
+    Write-Log $summary
+    $btnScan.Enabled = $true; $btnApply.Enabled = $true; $btnDeepScan.Enabled = $true; $btnDeepScan.Text = "Deep Scan"
+    $Script:ScanBusy = $false
+    Invoke-TabScanIfNeeded
+})
 $btnClear.Add_Click({ $txtOutput.Clear() })
 $btnOpenLog.Add_Click({
     if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile }
