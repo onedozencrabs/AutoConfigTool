@@ -2174,6 +2174,54 @@ function Revert_start_list_view {
     if ($ok) { return "success" } else { return "error" }
 }
 
+# ── Delete Temp Files ─────────────────────────────────────────────────────────
+# One-shot cleanup (noScan): when checked, Apply deletes everything inside the
+# signed-in user's %TEMP% (<profile>\AppData\Local\Temp), not the elevated
+# admin's. Files that are in use are skipped. The Temp folder itself is kept.
+function Get-InteractiveTempPath {
+    $profileDir = Get-InteractiveProfilePath
+    if (-not $profileDir) { return $null }
+    return (Join-Path $profileDir "AppData\Local\Temp")
+}
+function Scan_delete_temp_files { return "not-applied" }   # action, not a setting: always shows unchecked
+function Apply_delete_temp_files {
+    $temp = Get-InteractiveTempPath
+    # Guard: only ever empty a folder that really is a profile's AppData\Local\Temp
+    if (-not $temp -or $temp -notmatch '\\AppData\\Local\\Temp$' -or -not (Test-Path -LiteralPath $temp -PathType Container)) {
+        Write-Host "ERROR: Could not find the user's Temp folder ($temp)."
+        return "error"
+    }
+    Write-Host "Emptying $temp ..."
+    $items   = @(Get-ChildItem -LiteralPath $temp -Force -ErrorAction SilentlyContinue)
+    $deleted = 0; $skipped = 0; [long]$freed = 0
+    foreach ($item in $items) {
+        # Never delete the folder this tool is running from (e.g. run out of a zip in Temp)
+        $full = $item.FullName.TrimEnd('\') + '\'
+        if (($ScriptDir.TrimEnd('\') + '\').StartsWith($full, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $size = 0
+        try {
+            if ($item.PSIsContainer) {
+                $size = (Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            } else { $size = $item.Length }
+        } catch {}
+        try {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+            $deleted++; if ($size) { $freed += $size }
+        } catch {
+            # In use or access denied: leave it. A folder may be partly emptied.
+            $skipped++
+        }
+    }
+    $mb = [math]::Round($freed / 1MB, 1)
+    Write-Host "Deleted $deleted item(s), freed about $mb MB."
+    if ($skipped -gt 0) { Write-Host "Skipped $skipped item(s) that are in use (close open programs and run again to remove them)." }
+    return "success"
+}
+function Revert_delete_temp_files {
+    Write-Host "Deleted temp files can't be restored -- nothing to revert."
+    return "success"
+}
+
 # =============================================================================
 # LEGACY POLICY CLEANUP  --  PERMANENT, DO NOT REMOVE
 # Bug fix for older versions of this tool, which wrote Windows Group Policy
@@ -2310,6 +2358,8 @@ function Get-TaskList {
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy"; tab="optimize" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
+        # ── Cleanup ───────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="delete_temp_files";          name="Delete Temp Files";                    description="Deletes everything in the signed-in user's %TEMP% folder. Files in use are skipped. Runs each time it is checked and applied"; group="Cleanup"; noScan=$true; badge="Runs when applied (no scan)"; tab="optimize" },
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
         [PSCustomObject]@{ id="power_high_performance";     name="High Performance Power + No Hibernate"; description="High Perf plan, disk timeout=0, hibernation disabled";    group="System" }
     )
@@ -3153,7 +3203,8 @@ foreach ($task in $Tasks) {
     $card.Controls.Add($lblDesc)
 
     $lblBadge = New-Object System.Windows.Forms.Label
-    $lblBadge.Text      = if ($noScan) { "Install only (no scan)" } else { Get-ScanLabel "" }
+    $lblBadge.Text      = if ($task.PSObject.Properties["badge"] -and $task.badge) { $task.badge }
+                          elseif ($noScan) { "Install only (no scan)" } else { Get-ScanLabel "" }
     $lblBadge.Font      = $fontSmall
     $lblBadge.ForeColor = if ($noScan) { $clrSubtext } else { $clrUnknown }
     $lblBadge.Location  = New-Object System.Drawing.Point(40, 45)
