@@ -893,6 +893,15 @@ $Script:AppDetection = @{
         Names = @('^LibreOffice \d+(\.\d+)*$')
         UninstallArgs = "/qn"   # MSI install; Uninstall-FromArp runs msiexec /x /qn
     }
+    "RamenSoftware.7+TaskbarTweaker" = @{
+        # Installs per-user (AppData) by default; Program Files if chosen.
+        Exes  = @("%UserProfile%\AppData\Roaming\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe",
+                  "%ProgramFiles%\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe",
+                  "%ProgramFiles(x86)%\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe")
+        AppPaths = @()
+        Names = @('^7\+ Taskbar Tweaker')
+        UninstallArgs = "/S"   # NSIS silent switch, see Uninstall-FromArp
+    }
     "MIDIOX.DesktopRestore" = @{
         # Not in winget: installed from midiox.com (see Apply_install_desktop_restore).
         # Scan with -SkipWinget, since winget has no package to look up.
@@ -1753,6 +1762,22 @@ function Revert_install_desktop_restore {
     if ($result -ne "success") { "ERROR: Desktop Restore could not be removed. Uninstall it from Settings > Apps." }
     return $result
 }
+
+# ── Install 7+ Taskbar Tweaker (optional, Windows 10 only) ───────────────────
+# It does not support the Windows 11 taskbar (ramensoftware.com), so on
+# Windows 11 Apply refuses instead of installing something that won't work.
+# Scan still runs everywhere so an existing copy can be seen and removed.
+function Scan_install_7tt {
+    if (Test-AppInstalled "RamenSoftware.7+TaskbarTweaker") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_7tt {
+    if ($Script:Is_Win11) {
+        "ERROR: 7+ Taskbar Tweaker does not support the Windows 11 taskbar, so it was not installed. Use it on Windows 10."
+        return "error"
+    }
+    return Install-WingetPackage "RamenSoftware.7+TaskbarTweaker" "7+ Taskbar Tweaker" -OutputBox $txtOutput
+}
+function Revert_install_7tt { return Uninstall-WingetPackage "RamenSoftware.7+TaskbarTweaker" "7+ Taskbar Tweaker" -OutputBox $txtOutput }
 
 # ── Install LibreOffice (optional: not checked by Recommended) ────────────────
 function Scan_install_libreoffice {
@@ -2673,6 +2698,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
         [PSCustomObject]@{ id="install_desktop_restore"; name="Install Desktop Restore (Optional)";    description="Installs Desktop Restore from midiox.com, which saves and restores desktop icon positions from the desktop right-click menu (off by default)"; group="Software"; optional=$true },
+        [PSCustomObject]@{ id="install_7tt";           name="Install 7+ Taskbar Tweaker (Optional)";   description="Installs 7+ Taskbar Tweaker via winget to customize taskbar behavior. Windows 10 only: it does not support the Windows 11 taskbar (off by default)"; group="Software"; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
