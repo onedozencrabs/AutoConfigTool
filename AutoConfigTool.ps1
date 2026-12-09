@@ -909,22 +909,16 @@ $Script:AppDetection = @{
         AppPaths = @()
         Names = @('^(Malwarebytes )?AdwCleaner')
     }
-    "RamenSoftware.7+TaskbarTweaker" = @{
-        # Installs per-user (AppData) by default; Program Files if chosen.
-        Exes  = @("%UserProfile%\AppData\Roaming\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe",
-                  "%ProgramFiles%\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe",
-                  "%ProgramFiles(x86)%\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe")
-        AppPaths = @()
-        Names = @('^7\+ Taskbar Tweaker')
-        UninstallArgs = "/S"   # NSIS silent switch, see Uninstall-FromArp
-    }
     "MIDIOX.DesktopRestore" = @{
         # Not in winget: installed from midiox.com (see Apply_install_desktop_restore).
         # Scan with -SkipWinget, since winget has no package to look up.
         Exes  = @()
         AppPaths = @()
         Names = @('^Desktop Restore')
-        UninstallArgs = "/qn"   # MSI inside the installer; msiexec /x /qn
+        # Inno Setup (unins000.exe). Its QuietUninstallString is only /SILENT,
+        # which still shows a progress window, so use our own switches.
+        UninstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+        IgnoreQuietString = $true
     }
 }
 
@@ -1049,7 +1043,7 @@ function Uninstall-FromArp {
 
             $file = $null; $argStr = $null
             $us  = "$($props.UninstallString)".Trim()
-            $qus = "$($props.QuietUninstallString)".Trim()
+            $qus = if ($spec.IgnoreQuietString) { "" } else { "$($props.QuietUninstallString)".Trim() }
             if ($us -match '(?i)msiexec' -and $us -match '(\{[0-9A-Fa-f\-]{36}\})') {
                 $file = "$env:SystemRoot\System32\msiexec.exe"; $argStr = "/x $($Matches[1]) /qn /norestart"
             } else {
@@ -1728,10 +1722,9 @@ function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Offic
 # ── Install Desktop Restore (optional, from midiox.com) ───────────────────────
 # Saves and restores desktop icon positions (right-click the desktop). It is
 # not in winget, so the installer is downloaded from the vendor each time.
-# The installer is the same dual x86/x64 bootstrapper MIDI-OX uses, whose
-# silent switches are /auto /args="/quiet /norestart". If that ever stops
-# being silent the setup window just shows and the user can click through;
-# the result is checked afterwards either way.
+# The installer is Inno Setup (dual x86/x64); /VERYSILENT /SUPPRESSMSGBOXES
+# /NORESTART /SP- installs with no windows at all (same switches as the
+# Chocolatey package). The result is checked afterwards either way.
 $Script:DesktopRestoreUrl = "https://www.midiox.com/zip/DesktopRestoreInstall.exe"
 
 function Scan_install_desktop_restore {
@@ -1763,7 +1756,7 @@ function Apply_install_desktop_restore {
         }
 
         "Running the installer silently..."
-        $p = Start-Process -FilePath $file -ArgumentList '/auto /args="/quiet /norestart"' -PassThru -ErrorAction Stop
+        $p = Start-Process -FilePath $file -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -PassThru -ErrorAction Stop
         while (-not $p.HasExited) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
         "Installer exited with code $($p.ExitCode)."
 
@@ -1792,22 +1785,6 @@ function Revert_install_desktop_restore {
     if ($result -ne "success") { "ERROR: Desktop Restore could not be removed. Uninstall it from Settings > Apps." }
     return $result
 }
-
-# ── Install 7+ Taskbar Tweaker (optional, Windows 10 only) ───────────────────
-# It does not support the Windows 11 taskbar (ramensoftware.com), so on
-# Windows 11 Apply refuses instead of installing something that won't work.
-# Scan still runs everywhere so an existing copy can be seen and removed.
-function Scan_install_7tt {
-    if (Test-AppInstalled "RamenSoftware.7+TaskbarTweaker") { return "applied" } else { return "not-applied" }
-}
-function Apply_install_7tt {
-    if ($Script:Is_Win11) {
-        "ERROR: 7+ Taskbar Tweaker does not support the Windows 11 taskbar, so it was not installed. Use it on Windows 10."
-        return "error"
-    }
-    return Install-WingetPackage "RamenSoftware.7+TaskbarTweaker" "7+ Taskbar Tweaker" -OutputBox $txtOutput
-}
-function Revert_install_7tt { return Uninstall-WingetPackage "RamenSoftware.7+TaskbarTweaker" "7+ Taskbar Tweaker" -OutputBox $txtOutput }
 
 # ── Install LibreOffice (optional: not checked by Recommended) ────────────────
 function Scan_install_libreoffice {
@@ -2730,7 +2707,6 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
         [PSCustomObject]@{ id="install_desktop_restore"; name="Install Desktop Restore (Optional)";    description="Installs Desktop Restore from midiox.com, which saves and restores desktop icon positions from the desktop right-click menu (off by default)"; group="Software"; optional=$true },
-        [PSCustomObject]@{ id="install_7tt";           name="Install 7+ Taskbar Tweaker (Optional)";   description="Installs 7+ Taskbar Tweaker via winget to customize taskbar behavior. Windows 10 only: it does not support the Windows 11 taskbar (off by default)"; group="Software"; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
