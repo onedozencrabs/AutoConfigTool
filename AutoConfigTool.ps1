@@ -893,6 +893,22 @@ $Script:AppDetection = @{
         Names = @('^LibreOffice \d+(\.\d+)*$')
         UninstallArgs = "/qn"   # MSI install; Uninstall-FromArp runs msiexec /x /qn
     }
+    # winget "portable" packages (zip / single exe): files go under
+    # WinGet\Packages, with links in WinGet\Links and a Programs and Features
+    # entry named after the package. Installed with --scope machine so the
+    # tools are on PATH for every user.
+    "Microsoft.Sysinternals.PsTools" = @{
+        Exes  = @("%ProgramFiles%\WinGet\Links\PsExec.exe",
+                  "%UserProfile%\AppData\Local\Microsoft\WinGet\Links\PsExec.exe")
+        AppPaths = @()
+        Names = @('^PsTools')
+    }
+    "Malwarebytes.AdwCleaner" = @{
+        Exes  = @("%ProgramFiles%\WinGet\Links\adwcleaner.exe",
+                  "%UserProfile%\AppData\Local\Microsoft\WinGet\Links\adwcleaner.exe")
+        AppPaths = @()
+        Names = @('^(Malwarebytes )?AdwCleaner')
+    }
     "RamenSoftware.7+TaskbarTweaker" = @{
         # Installs per-user (AppData) by default; Program Files if chosen.
         Exes  = @("%UserProfile%\AppData\Roaming\7+ Taskbar Tweaker\7+ Taskbar Tweaker.exe",
@@ -1689,6 +1705,20 @@ function Revert_notepad_classic {
     }
     return "error"
 }
+
+# ── Install PsTools (Sysinternals) ─────────────────────────────────────────────
+function Scan_install_pstools {
+    if (Test-AppInstalled "Microsoft.Sysinternals.PsTools") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_pstools  { return Install-WingetPackage "Microsoft.Sysinternals.PsTools" "PsTools" -ExtraArgs @("--scope","machine") -OutputBox $txtOutput }
+function Revert_install_pstools { return Uninstall-WingetPackage "Microsoft.Sysinternals.PsTools" "PsTools" -OutputBox $txtOutput }
+
+# ── Install AdwCleaner (optional) ─────────────────────────────────────────────
+function Scan_install_adwcleaner {
+    if (Test-AppInstalled "Malwarebytes.AdwCleaner") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_adwcleaner  { return Install-WingetPackage "Malwarebytes.AdwCleaner" "AdwCleaner" -ExtraArgs @("--scope","machine") -OutputBox $txtOutput }
+function Revert_install_adwcleaner { return Uninstall-WingetPackage "Malwarebytes.AdwCleaner" "AdwCleaner" -OutputBox $txtOutput }
 
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
@@ -2695,6 +2725,8 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
         [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
+        [PSCustomObject]@{ id="install_pstools";       name="Install PsTools";                         description="Installs the Sysinternals PsTools suite (PsExec, PsKill, PsInfo...) via winget, on PATH for all users"; group="Software" },
+        [PSCustomObject]@{ id="install_adwcleaner";    name="Install AdwCleaner (Optional)";           description="Installs Malwarebytes AdwCleaner (adware and junkware scanner) via winget (off by default)"; group="Software"; optional=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
         [PSCustomObject]@{ id="install_desktop_restore"; name="Install Desktop Restore (Optional)";    description="Installs Desktop Restore from midiox.com, which saves and restores desktop icon positions from the desktop right-click menu (off by default)"; group="Software"; optional=$true },
