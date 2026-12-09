@@ -2116,56 +2116,61 @@ function Revert_disable_start_recommended {
 }
 
 # ── Disable Recommendations for Tips, Shortcuts, New Apps, and More ──────────
-# SubscribedContent-338388Enabled: 0=Off 1=On -- desired: 0
+# Settings > Personalization > Start toggle. Start_IrisRecommendations: 0=Off,
+# 1 or missing=On -- desired: 0
+$Script:StartAdvancedKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 function Scan_disable_start_tip_recs {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled"
+    $v = Get-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations"
     if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_start_tip_recs {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 0
-    Write-Host "Start menu tip/shortcut/app recommendations disabled."
+    $ok = Set-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations" 0
+    Write-Host "Start menu tip/shortcut/new app recommendations turned off."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_start_tip_recs {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 1
-    Write-Host "Start menu tip/shortcut/app recommendations re-enabled."
+    $ok = Set-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations" 1
+    Write-Host "Start menu tip/shortcut/new app recommendations turned back on."
     if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Show Mobile Device in Start ───────────────────────────────────────
-# PhoneLink integration toggle: 0=Off 1=On -- desired: 0
+# Settings > Personalization > Start > "Show mobile device in Start".
+# Companions\Microsoft.YourPhone_8wekyb3d8bbwe IsEnabled: 0=Off, 1 or missing=On
+# -- desired: 0
+$Script:StartPhoneCompanionKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe"
 function Scan_disable_start_mobile {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_ShowClassicMode"
-    # PhoneLink / Mobile device card lives under a separate CDM key
-    $v2 = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled"
-    if ($v2 -eq 0) { return "applied" } else { return "not-applied" }
+    $v = Get-RegValue $Script:StartPhoneCompanionKey "IsEnabled"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_start_mobile {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 0
-    Write-Host "Mobile device card hidden from Start menu."
+    $ok = Set-RegValue $Script:StartPhoneCompanionKey "IsEnabled" 0
+    Write-Host "Mobile device turned off in Start menu."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_start_mobile {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 1
-    Write-Host "Mobile device card restored in Start menu."
+    $ok = Set-RegValue $Script:StartPhoneCompanionKey "IsEnabled" 1
+    Write-Host "Mobile device turned back on in Start menu."
     if ($ok) { return "success" } else { return "error" }
 }
 
-# ── Start Menu: List View / Turn off Categories (25H2+) ──────────────────────
-# Start_Layout: 0=Grid/Pinned 1=More Pins 2=More Recs (default)
-# On 25H2+ ShowAppListInStart: 0=Categories(default) 1=List -- desired: 1
+# ── Start Menu: All Apps as List instead of Categories (25H2+) ───────────────
+# The View menu in Start's All apps section. AllAppsViewMode: 0 or missing=
+# Category (default), 1=Grid, 2=List -- desired: 2. Start picks it up after
+# Explorer restarts or the user signs out.
+$Script:StartKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start"
 function Scan_start_list_view {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart"
-    if ($v -eq 1) { return "applied" } else { return "not-applied" }
+    $v = Get-RegValue $Script:StartKey "AllAppsViewMode"
+    if ($v -eq 2) { return "applied" } else { return "not-applied" }
 }
 function Apply_start_list_view {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 1
-    Write-Host "Start menu switched to List view (categories disabled). Requires 25H2+."
+    $ok = Set-RegValue $Script:StartKey "AllAppsViewMode" 2
+    Write-Host "Start menu All apps set to List view. Takes effect after Explorer restarts or you sign out. Requires 25H2+."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_start_list_view {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 0
-    Write-Host "Start menu restored to Categories view."
+    $ok = Set-RegValue $Script:StartKey "AllAppsViewMode" 0
+    Write-Host "Start menu All apps set back to Category view."
     if ($ok) { return "success" } else { return "error" }
 }
 
@@ -2293,14 +2298,15 @@ function Get-TaskList {
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
+        # ── Start Menu ────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Show Recommended Files in Start"; description="Turns off 'Show recommended files in Start, recent files in File Explorer, and items in Jump Lists'"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Tips, Shortcuts & New App Recs"; description="Turns off 'Show recommendations for tips, shortcuts, new apps, and more' in Start"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Show Mobile Device in Start";   description="Turns off 'Show mobile device in Start' (the Phone Link panel)"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: Categories to List (25H2+)"; description="Switches the All apps section of Start from Category view to List view. Takes effect after Explorer restarts or you sign out (Windows 11 25H2 or later)"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
         [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true; tab="optimize" },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy"; tab="optimize" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
