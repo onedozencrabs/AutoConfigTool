@@ -1872,45 +1872,103 @@ function Revert_disable_chrome_reporter {
 }
 
 # ── Force Install uBlock Origin (all browsers) ────────────────────────────────
+# Chrome, Edge, Brave: Chromium ExtensionInstallForcelist policy.
+# Firefox (only if installed): ExtensionSettings policy in the registry
+#   (HKLM\SOFTWARE\Policies\Mozilla\Firefox, REG_MULTI_SZ JSON), which works
+#   for any install location. Older versions of this tool wrote
+#   <Firefox>\distribution\policies.json instead; that file is removed if it
+#   is the one this tool wrote.
+# Opera (only if installed): Opera does not support enterprise policies, so
+#   it can't be force-installed; the output says so and links the add-on.
+$Script:FirefoxPolicyKey  = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox"
+$Script:UBlockFirefoxId   = "uBlock0@raymondhill.net"
+$Script:UBlockFirefoxJson = '{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}'
+$Script:LegacyFirefoxPolicies = '{"policies":{"ExtensionSettings":{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}}}'
+
+function Get-ProgramFilesDirs {
+    $dirs = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+    return @($dirs)
+}
+function Test-FirefoxInstalled {
+    foreach ($d in Get-ProgramFilesDirs) { if (Test-Path (Join-Path $d "Mozilla Firefox\firefox.exe")) { return $true } }
+    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe") { return $true }
+    $prof = Get-InteractiveProfilePath
+    if ($prof -and (Test-Path (Join-Path $prof "AppData\Local\Mozilla Firefox\firefox.exe"))) { return $true }
+    return $false
+}
+function Test-OperaInstalled {
+    $prof = Get-InteractiveProfilePath
+    $cands = @()
+    if ($prof) { $cands += (Join-Path $prof "AppData\Local\Programs\Opera\opera.exe"), (Join-Path $prof "AppData\Local\Programs\Opera GX\opera.exe") }
+    foreach ($d in Get-ProgramFilesDirs) { $cands += (Join-Path $d "Opera\opera.exe"), (Join-Path $d "Opera GX\opera.exe") }
+    foreach ($c in $cands) { if (Test-Path $c) { return $true } }
+    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\opera.exe")
+}
+function Test-FirefoxUBlockPolicy {
+    $v = Get-RegValue $Script:FirefoxPolicyKey "ExtensionSettings"
+    return ($v -and ((@($v) -join "`n") -like "*$($Script:UBlockFirefoxId)*"))
+}
+function Remove-LegacyFirefoxPoliciesJson {
+    foreach ($d in Get-ProgramFilesDirs) {
+        $f = Join-Path $d "Mozilla Firefox\distribution\policies.json"
+        if (-not (Test-Path $f)) { continue }
+        try {
+            $txt = (Get-Content -LiteralPath $f -Raw -ErrorAction Stop).Trim([char]0xFEFF).Trim()
+            if ($txt -eq $Script:LegacyFirefoxPolicies) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+                Write-Host "Removed old Firefox policies.json written by an earlier version ($f)."
+            }
+        } catch {}
+    }
+}
+
 function Scan_ublock_all_browsers {
     $chromeKey = Get-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1"
     $edgeKey   = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1"
-    if ($chromeKey -and $edgeKey) { return "applied" } else { return "not-applied" }
+    if (-not ($chromeKey -and $edgeKey)) { return "not-applied" }
+    if ((Test-FirefoxInstalled) -and -not (Test-FirefoxUBlockPolicy)) { return "not-applied" }
+    return "applied"
 }
 function Apply_ublock_all_browsers {
+    $ok = $true
     # Chrome (MV2)
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String") -and $ok
     # Chrome (MV3)
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "2" "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "2" "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx" "String") -and $ok
     # Edge
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1" "odfafepnkmbhccpbejgmiehpchacaeak;https://edge.microsoft.com/extensionwebstorebase/v1/crx" "String"
-    # Opera
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1" "odfafepnkmbhccpbejgmiehpchacaeak;https://edge.microsoft.com/extensionwebstorebase/v1/crx" "String") -and $ok
     # Brave
-    Set-RegValue "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String") -and $ok
+    Write-Host "uBlock Origin force-installed for Chrome, Edge and Brave."
+
     # Firefox
-    $ffPaths = @("$env:ProgramFiles\Mozilla Firefox\distribution", "$env:ProgramFiles(x86)\Mozilla Firefox\distribution")
-    $policies = '{"policies":{"ExtensionSettings":{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}}}'
-    foreach ($p in $ffPaths) {
-        if (Test-Path (Split-Path $p -Parent)) {
-            New-Item -Path $p -ItemType Directory -Force | Out-Null
-            $policies | Set-Content "$p\policies.json" -Encoding UTF8
-        }
+    if (Test-FirefoxInstalled) {
+        $ffOk = Set-RegValue $Script:FirefoxPolicyKey "ExtensionSettings" ([string[]]@($Script:UBlockFirefoxJson)) "MultiString"
+        if ($ffOk) { Write-Host "uBlock Origin force-installed for Firefox (applies the next time Firefox starts)." }
+        else { $ok = $false }
+        Remove-LegacyFirefoxPoliciesJson
+    } else {
+        Write-Host "Firefox not found -- skipped."
     }
-    Write-Host "uBlock Origin force-installed for Chrome, Edge, Opera, Brave, Firefox."
-    return "success"
+
+    # Opera
+    if (Test-OperaInstalled) {
+        Write-Host "Opera found, but Opera does not support force-installing extensions by policy. Install uBlock Origin in Opera from https://addons.opera.com/extensions/details/ublock/"
+    } else {
+        Write-Host "Opera not found -- skipped."
+    }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_ublock_all_browsers {
     $paths = @(
         "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist",
         "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist",
-        "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist",
+        "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist",   # written by older versions
         "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"
     )
     foreach ($p in $paths) { if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue } }
-    foreach ($ff in @("$env:ProgramFiles\Mozilla Firefox\distribution\policies.json","$env:ProgramFiles(x86)\Mozilla Firefox\distribution\policies.json")) {
-        if (Test-Path $ff) { Remove-Item $ff -Force -ErrorAction SilentlyContinue }
-    }
+    if (Test-FirefoxUBlockPolicy) { $null = Remove-RegValue $Script:FirefoxPolicyKey "ExtensionSettings" }
+    Remove-LegacyFirefoxPoliciesJson
     Write-Host "uBlock Origin force-install policies removed."
     return "success"
 }
@@ -2406,7 +2464,7 @@ function Remove-LegacyPolicyValues {
 function Get-TaskList {
     return @(
         # ── Browser Policies ──────────────────────────────────────────────────
-        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge and Brave, plus Firefox if installed. Opera has no policy support, so it gets a link to install it by hand"; group="Browser"; tab="optimize" },
         [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser" },
         [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser"; tab="optimize" },
         [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser"; tab="optimize" },
