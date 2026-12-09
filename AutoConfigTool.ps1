@@ -3547,11 +3547,19 @@ function Invoke-TabScanIfNeeded {
     $tab = $Script:ActiveTab
     if ($Script:ScannedTabs[$tab]) { return }
     $hasTasks = @($VisibleTasks | Where-Object { (Get-TaskTab $_) -eq $tab }).Count -gt 0
-    if (-not $hasTasks) { $Script:ScannedTabs[$tab] = $true; return }
+    $title = ($TabDefs | Where-Object { $_.Key -eq $tab }).Title
+    if (-not $hasTasks) {
+        # Same first-open message as the other tabs, so every tab behaves alike
+        $Script:ScannedTabs[$tab] = $true
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("`r`nOpened $title tab: no tasks to scan yet.`r`n")
+        $txtOutput.ScrollToCaret()
+        $lblStatus.Text = "$title scan: no tasks"; $lblStatus.ForeColor = $clrSubtext
+        return
+    }
 
     $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false
-    $title = ($TabDefs | Where-Object { $_.Key -eq $tab }).Title
     $txtOutput.SelectionColor = $clrSubtext
     $txtOutput.AppendText("`r`nOpened $title tab, scanning it now...`r`n")
     $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @($tab)
@@ -3829,10 +3837,10 @@ $Form.Add_Shown({
         $txtOutput.AppendText("Settings take full effect after the next sign-out or restart. Re-apply any of those tasks below to use the new method.`r`n`r`n")
     }
 
-    # Configure and Optimize (quick registry checks) are scanned at startup; Install and Remove scan when opened
+    # Only Configure is scanned at startup; every other tab scans the first time it is opened
     $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false
-    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config","optimize")
+    $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config")
     $btnScan.Enabled = $true; $btnApply.Enabled = $true
     $Script:ScanBusy = $false
     $summary = "Startup scan: $($counts.Applied) active, $($counts.Pending) inactive"
