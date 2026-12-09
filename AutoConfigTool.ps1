@@ -863,6 +863,7 @@ $Script:AppDetection = @{
         Exes  = @("%ProgramFiles%\VideoLAN\VLC\vlc.exe", "%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe")
         AppPaths = @("vlc.exe")
         Names = @('^VLC media player')
+        UninstallArgs = "/S"   # NSIS silent switch, see Uninstall-FromArp
     }
     "7zip.7zip" = @{
         Exes  = @("%ProgramFiles%\7-Zip\7z.exe", "%ProgramFiles(x86)%\7-Zip\7z.exe")
@@ -970,6 +971,81 @@ function Find-InstalledApp {
     # 4. winget's own view (slow; skipped right after an install attempt)
     if (-not $SkipWinget -and (Test-WingetPackage $PackageId)) { return "winget list" }
     return $null
+}
+
+# ── Uninstall straight from Programs and Features ─────────────────────────────
+# winget uninstall runs the app's own uninstaller, and when it can't match the
+# installed copy to its catalog it doesn't know the silent switch. VLC then
+# opens its NSIS wizard (which starts with an "Installer Language" box and
+# looks like the installer) instead of uninstalling quietly. For apps whose
+# AppDetection entry has UninstallArgs, run the uninstaller listed in
+# Programs and Features directly with the right silent switch:
+#   MsiExec entries -> msiexec /x {GUID} /qn /norestart
+#   other entries   -> QuietUninstallString if present, else
+#                      UninstallString + UninstallArgs
+# NSIS uninstallers return at once and finish in a copy under %TEMP%, so
+# success is judged by the app actually disappearing (polled, up to 3 min).
+# Returns "success", "error", or $null when there is no entry to run (the
+# caller then falls back to winget).
+function Uninstall-FromArp {
+    param([string]$PackageId, [string]$DisplayName)
+    $spec = $Script:AppDetection[$PackageId]
+    if (-not $spec -or -not $spec.UninstallArgs -or $spec.Names.Count -eq 0) { return $null }
+
+    $roots = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+               "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+    $hku = Get-InteractiveHkuRoot
+    if ($hku) { $roots += "$hku\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+    else      { $roots += "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+
+    $ran = 0
+    foreach ($root in $roots) {
+        foreach ($e in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $props = Get-ItemProperty -LiteralPath $e.PSPath -ErrorAction SilentlyContinue
+            $dn = $props.DisplayName
+            if (-not $dn) { continue }
+            if (-not ($spec.Names | Where-Object { $dn -match $_ })) { continue }
+
+            $file = $null; $argStr = $null
+            $us  = "$($props.UninstallString)".Trim()
+            $qus = "$($props.QuietUninstallString)".Trim()
+            if ($us -match '(?i)msiexec' -and $us -match '(\{[0-9A-Fa-f\-]{36}\})') {
+                $file = "$env:SystemRoot\System32\msiexec.exe"; $argStr = "/x $($Matches[1]) /qn /norestart"
+            } else {
+                $cmd = if ($qus) { $qus } else { $us }
+                if (-not $cmd) { continue }
+                if ($cmd -match '^\s*"([^"]+)"\s*(.*)$') { $file = $Matches[1]; $argStr = $Matches[2] }
+                elseif ($cmd -match '^\s*(.+?\.exe)\s*(.*)$') { $file = $Matches[1]; $argStr = $Matches[2] }
+                else { continue }
+                if (-not $qus) { $argStr = "$argStr $($spec.UninstallArgs)".Trim() }
+            }
+            $file = [Environment]::ExpandEnvironmentVariables($file)
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+
+            "Running $dn uninstaller: `"$file`" $argStr"
+            try {
+                $p = if ($argStr) { Start-Process -FilePath $file -ArgumentList $argStr -PassThru -ErrorAction Stop }
+                     else         { Start-Process -FilePath $file -PassThru -ErrorAction Stop }
+                while (-not $p.HasExited) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+                $ran++
+            } catch {
+                "Could not start the $dn uninstaller: $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($ran -eq 0) { return $null }
+
+    $deadline = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Find-InstalledApp $PackageId -SkipWinget)) {
+            "$DisplayName uninstalled."
+            return "success"
+        }
+        $until = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+    }
+    "$DisplayName is still installed after its uninstaller ran -- trying winget instead."
+    return "error"
 }
 
 function Test-AppInstalled {
@@ -1302,6 +1378,15 @@ function Uninstall-WingetPackage {
         "$DisplayName is not installed -- nothing to remove."
         return "success"
     }
+    # Apps with a known silent switch are removed with their own uninstaller
+    # first; winget is the fallback (see Uninstall-FromArp).
+    # Its text lines pass through to the output; its result is kept out of
+    # the stream so an "error" here can't override winget's result.
+    $arp = $null
+    foreach ($line in @(Uninstall-FromArp $PackageId $DisplayName)) {
+        if ("$line" -in "success","error") { $arp = "$line" } else { $line }
+    }
+    if ($arp -eq "success") { return "success" }
     return Invoke-WingetAction "uninstall" $PackageId $DisplayName (@("--silent") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
