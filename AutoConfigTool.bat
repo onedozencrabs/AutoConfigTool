@@ -6,9 +6,19 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
-if not exist "C:\PCR" mkdir "C:\PCR"
-if not exist "C:\PCR\Scripts" mkdir "C:\PCR\Scripts"
-xcopy "%~dp0AutoConfigTool.*" C:\PCR\Scripts /e /i /y
+
+rem Install to C:\PCR\Scripts and run from there, so the log, task state and
+rem any self-updates stay on this PC instead of wherever the .bat was launched.
+set "ACT_DIR=C:\PCR\Scripts"
+if not exist "%ACT_DIR%" mkdir "%ACT_DIR%"
+if /i not "%~dp0"=="%ACT_DIR%\" (
+    copy /y "%~dp0AutoConfigTool.ps1" "%ACT_DIR%\AutoConfigTool.ps1" >nul || (
+        echo Couldn't copy AutoConfigTool.ps1 to %ACT_DIR%.
+        pause
+        exit /b 1
+    )
+    copy /y "%~dp0AutoConfigTool.bat" "%ACT_DIR%\AutoConfigTool.bat" >nul
+)
 
 echo Starting up....
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%~dp0AutoConfigTool.ps1\"'"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -WorkingDirectory '%ACT_DIR%' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%ACT_DIR%\AutoConfigTool.ps1\"'"
