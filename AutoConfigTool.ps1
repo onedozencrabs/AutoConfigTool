@@ -1826,13 +1826,12 @@ function Revert_set_timezone_est {
     return "success"
 }
 
-# ── Power: High Performance + Disable Disk Timeout + Disable Hibernation ─────
+# ── Power: High Performance + Disable Disk Timeout ───────────────────────────
 function Scan_power_high_performance {
     try {
         $active = powercfg /getactivescheme
         $diskAC = (powercfg /query SCHEME_CURRENT SUB_DISK DISKIDLE | Select-String "AC Power Setting Index" | ForEach-Object { $_ -replace '.*0x','' }).Trim()
-        $hibFile = "$env:SystemRoot\hiberfil.sys"
-        if ($active -match "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" -and $diskAC -eq "00000000" -and -not (Test-Path $hibFile)) {
+        if ($active -match "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" -and $diskAC -eq "00000000") {
             return "applied"
         }
         return "not-applied"
@@ -1842,16 +1841,33 @@ function Apply_power_high_performance {
     powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
     powercfg /X /disk-timeout-ac 0
     powercfg /X /disk-timeout-dc 0
-    powercfg /H OFF
-    Write-Host "High Performance plan active; disk timeout disabled; hibernation off."
+    Write-Host "High Performance plan active; disk timeout disabled."
     return "success"
 }
 function Revert_power_high_performance {
     powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e
     powercfg /X /disk-timeout-ac 20
     powercfg /X /disk-timeout-dc 10
+    Write-Host "Balanced plan restored; disk timeout reset."
+    return "success"
+}
+
+# ── Power: Disable Hibernation ────────────────────────────────────────────────
+# powercfg /H OFF also deletes hiberfil.sys and turns off Fast Startup.
+function Scan_disable_hibernate {
+    $v = Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Control\Power" "HibernateEnabled"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_hibernate {
+    powercfg /H OFF
+    if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: powercfg /H OFF failed (exit $LASTEXITCODE)."; return "error" }
+    Write-Host "Hibernation off (hiberfil.sys removed)."
+    return "success"
+}
+function Revert_disable_hibernate {
     powercfg /H ON
-    Write-Host "Balanced plan restored; disk timeout reset; hibernation re-enabled."
+    if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: powercfg /H ON failed (exit $LASTEXITCODE)."; return "error" }
+    Write-Host "Hibernation re-enabled."
     return "success"
 }
 
@@ -1872,45 +1888,103 @@ function Revert_disable_chrome_reporter {
 }
 
 # ── Force Install uBlock Origin (all browsers) ────────────────────────────────
+# Chrome, Edge, Brave: Chromium ExtensionInstallForcelist policy.
+# Firefox (only if installed): ExtensionSettings policy in the registry
+#   (HKLM\SOFTWARE\Policies\Mozilla\Firefox, REG_MULTI_SZ JSON), which works
+#   for any install location. Older versions of this tool wrote
+#   <Firefox>\distribution\policies.json instead; that file is removed if it
+#   is the one this tool wrote.
+# Opera (only if installed): Opera does not support enterprise policies, so
+#   it can't be force-installed; the output says so and links the add-on.
+$Script:FirefoxPolicyKey  = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox"
+$Script:UBlockFirefoxId   = "uBlock0@raymondhill.net"
+$Script:UBlockFirefoxJson = '{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}'
+$Script:LegacyFirefoxPolicies = '{"policies":{"ExtensionSettings":{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}}}'
+
+function Get-ProgramFilesDirs {
+    $dirs = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+    return @($dirs)
+}
+function Test-FirefoxInstalled {
+    foreach ($d in Get-ProgramFilesDirs) { if (Test-Path (Join-Path $d "Mozilla Firefox\firefox.exe")) { return $true } }
+    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe") { return $true }
+    $prof = Get-InteractiveProfilePath
+    if ($prof -and (Test-Path (Join-Path $prof "AppData\Local\Mozilla Firefox\firefox.exe"))) { return $true }
+    return $false
+}
+function Test-OperaInstalled {
+    $prof = Get-InteractiveProfilePath
+    $cands = @()
+    if ($prof) { $cands += (Join-Path $prof "AppData\Local\Programs\Opera\opera.exe"), (Join-Path $prof "AppData\Local\Programs\Opera GX\opera.exe") }
+    foreach ($d in Get-ProgramFilesDirs) { $cands += (Join-Path $d "Opera\opera.exe"), (Join-Path $d "Opera GX\opera.exe") }
+    foreach ($c in $cands) { if (Test-Path $c) { return $true } }
+    return (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\opera.exe")
+}
+function Test-FirefoxUBlockPolicy {
+    $v = Get-RegValue $Script:FirefoxPolicyKey "ExtensionSettings"
+    return ($v -and ((@($v) -join "`n") -like "*$($Script:UBlockFirefoxId)*"))
+}
+function Remove-LegacyFirefoxPoliciesJson {
+    foreach ($d in Get-ProgramFilesDirs) {
+        $f = Join-Path $d "Mozilla Firefox\distribution\policies.json"
+        if (-not (Test-Path $f)) { continue }
+        try {
+            $txt = (Get-Content -LiteralPath $f -Raw -ErrorAction Stop).Trim([char]0xFEFF).Trim()
+            if ($txt -eq $Script:LegacyFirefoxPolicies) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+                Write-Host "Removed old Firefox policies.json written by an earlier version ($f)."
+            }
+        } catch {}
+    }
+}
+
 function Scan_ublock_all_browsers {
     $chromeKey = Get-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1"
     $edgeKey   = Get-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1"
-    if ($chromeKey -and $edgeKey) { return "applied" } else { return "not-applied" }
+    if (-not ($chromeKey -and $edgeKey)) { return "not-applied" }
+    if ((Test-FirefoxInstalled) -and -not (Test-FirefoxUBlockPolicy)) { return "not-applied" }
+    return "applied"
 }
 function Apply_ublock_all_browsers {
+    $ok = $true
     # Chrome (MV2)
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String") -and $ok
     # Chrome (MV3)
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "2" "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist" "2" "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx" "String") -and $ok
     # Edge
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1" "odfafepnkmbhccpbejgmiehpchacaeak;https://edge.microsoft.com/extensionwebstorebase/v1/crx" "String"
-    # Opera
-    Set-RegValue "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist" "1" "odfafepnkmbhccpbejgmiehpchacaeak;https://edge.microsoft.com/extensionwebstorebase/v1/crx" "String") -and $ok
     # Brave
-    Set-RegValue "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String"
+    $ok = (Set-RegValue "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist" "1" "cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx" "String") -and $ok
+    Write-Host "uBlock Origin force-installed for Chrome, Edge and Brave."
+
     # Firefox
-    $ffPaths = @("$env:ProgramFiles\Mozilla Firefox\distribution", "$env:ProgramFiles(x86)\Mozilla Firefox\distribution")
-    $policies = '{"policies":{"ExtensionSettings":{"uBlock0@raymondhill.net":{"installation_mode":"force_installed","install_url":"https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"}}}}'
-    foreach ($p in $ffPaths) {
-        if (Test-Path (Split-Path $p -Parent)) {
-            New-Item -Path $p -ItemType Directory -Force | Out-Null
-            $policies | Set-Content "$p\policies.json" -Encoding UTF8
-        }
+    if (Test-FirefoxInstalled) {
+        $ffOk = Set-RegValue $Script:FirefoxPolicyKey "ExtensionSettings" ([string[]]@($Script:UBlockFirefoxJson)) "MultiString"
+        if ($ffOk) { Write-Host "uBlock Origin force-installed for Firefox (applies the next time Firefox starts)." }
+        else { $ok = $false }
+        Remove-LegacyFirefoxPoliciesJson
+    } else {
+        Write-Host "Firefox not found -- skipped."
     }
-    Write-Host "uBlock Origin force-installed for Chrome, Edge, Opera, Brave, Firefox."
-    return "success"
+
+    # Opera
+    if (Test-OperaInstalled) {
+        Write-Host "Opera found, but Opera does not support force-installing extensions by policy. Install uBlock Origin in Opera from https://addons.opera.com/extensions/details/ublock/"
+    } else {
+        Write-Host "Opera not found -- skipped."
+    }
+    if ($ok) { return "success" } else { return "error" }
 }
 function Revert_ublock_all_browsers {
     $paths = @(
         "HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist",
         "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist",
-        "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist",
+        "HKLM:\SOFTWARE\Policies\Opera\Software\extension_install_forcelist",   # written by older versions
         "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist"
     )
     foreach ($p in $paths) { if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue } }
-    foreach ($ff in @("$env:ProgramFiles\Mozilla Firefox\distribution\policies.json","$env:ProgramFiles(x86)\Mozilla Firefox\distribution\policies.json")) {
-        if (Test-Path $ff) { Remove-Item $ff -Force -ErrorAction SilentlyContinue }
-    }
+    if (Test-FirefoxUBlockPolicy) { $null = Remove-RegValue $Script:FirefoxPolicyKey "ExtensionSettings" }
+    Remove-LegacyFirefoxPoliciesJson
     Write-Host "uBlock Origin force-install policies removed."
     return "success"
 }
@@ -2116,56 +2190,195 @@ function Revert_disable_start_recommended {
 }
 
 # ── Disable Recommendations for Tips, Shortcuts, New Apps, and More ──────────
-# SubscribedContent-338388Enabled: 0=Off 1=On -- desired: 0
+# Settings > Personalization > Start toggle. Start_IrisRecommendations: 0=Off,
+# 1 or missing=On -- desired: 0
+$Script:StartAdvancedKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 function Scan_disable_start_tip_recs {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled"
+    $v = Get-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations"
     if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_start_tip_recs {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 0
-    Write-Host "Start menu tip/shortcut/app recommendations disabled."
+    $ok = Set-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations" 0
+    Write-Host "Start menu tip/shortcut/new app recommendations turned off."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_start_tip_recs {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 1
-    Write-Host "Start menu tip/shortcut/app recommendations re-enabled."
+    $ok = Set-RegValue $Script:StartAdvancedKey "Start_IrisRecommendations" 1
+    Write-Host "Start menu tip/shortcut/new app recommendations turned back on."
     if ($ok) { return "success" } else { return "error" }
 }
 
 # ── Disable Show Mobile Device in Start ───────────────────────────────────────
-# PhoneLink integration toggle: 0=Off 1=On -- desired: 0
+# Settings > Personalization > Start > "Show mobile device in Start".
+# Companions\Microsoft.YourPhone_8wekyb3d8bbwe IsEnabled: 0=Off, 1 or missing=On
+# -- desired: 0
+$Script:StartPhoneCompanionKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe"
 function Scan_disable_start_mobile {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_ShowClassicMode"
-    # PhoneLink / Mobile device card lives under a separate CDM key
-    $v2 = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled"
-    if ($v2 -eq 0) { return "applied" } else { return "not-applied" }
+    $v = Get-RegValue $Script:StartPhoneCompanionKey "IsEnabled"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
 }
 function Apply_disable_start_mobile {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 0
-    Write-Host "Mobile device card hidden from Start menu."
+    $ok = Set-RegValue $Script:StartPhoneCompanionKey "IsEnabled" 0
+    Write-Host "Mobile device turned off in Start menu."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_disable_start_mobile {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-353696Enabled" 1
-    Write-Host "Mobile device card restored in Start menu."
+    $ok = Set-RegValue $Script:StartPhoneCompanionKey "IsEnabled" 1
+    Write-Host "Mobile device turned back on in Start menu."
     if ($ok) { return "success" } else { return "error" }
 }
 
-# ── Start Menu: List View / Turn off Categories (25H2+) ──────────────────────
-# Start_Layout: 0=Grid/Pinned 1=More Pins 2=More Recs (default)
-# On 25H2+ ShowAppListInStart: 0=Categories(default) 1=List -- desired: 1
+# ── Start Menu: All Apps as List instead of Categories (25H2+) ───────────────
+# The View menu in Start's All apps section. AllAppsViewMode: 0 or missing=
+# Category (default), 1=Grid, 2=List -- desired: 2. Start picks it up after
+# Explorer restarts or the user signs out.
+$Script:StartKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start"
 function Scan_start_list_view {
-    $v = Get-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart"
-    if ($v -eq 1) { return "applied" } else { return "not-applied" }
+    $v = Get-RegValue $Script:StartKey "AllAppsViewMode"
+    if ($v -eq 2) { return "applied" } else { return "not-applied" }
 }
 function Apply_start_list_view {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 1
-    Write-Host "Start menu switched to List view (categories disabled). Requires 25H2+."
+    $ok = Set-RegValue $Script:StartKey "AllAppsViewMode" 2
+    Write-Host "Start menu All apps set to List view. Takes effect after Explorer restarts or you sign out. Requires 25H2+."
     if ($ok) { return "success" } else { return "error" }
 }
 function Revert_start_list_view {
-    $ok = Set-RegValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Start" "ShowAppListInStart" 0
-    Write-Host "Start menu restored to Categories view."
+    $ok = Set-RegValue $Script:StartKey "AllAppsViewMode" 0
+    Write-Host "Start menu All apps set back to Category view."
+    if ($ok) { return "success" } else { return "error" }
+}
+
+# ── Delete Temp Files ─────────────────────────────────────────────────────────
+# One-shot cleanup (noScan): when checked, Apply deletes everything inside the
+# signed-in user's %TEMP% (<profile>\AppData\Local\Temp), not the elevated
+# admin's. Files that are in use are skipped. The Temp folder itself is kept.
+function Get-InteractiveTempPath {
+    $profileDir = Get-InteractiveProfilePath
+    if (-not $profileDir) { return $null }
+    return (Join-Path $profileDir "AppData\Local\Temp")
+}
+function Scan_delete_temp_files { return "not-applied" }   # action, not a setting: always shows unchecked
+function Apply_delete_temp_files {
+    $temp = Get-InteractiveTempPath
+    # Guard: only ever empty a folder that really is a profile's AppData\Local\Temp
+    if (-not $temp -or $temp -notmatch '\\AppData\\Local\\Temp$' -or -not (Test-Path -LiteralPath $temp -PathType Container)) {
+        Write-Host "ERROR: Could not find the user's Temp folder ($temp)."
+        return "error"
+    }
+    Write-Host "Emptying $temp ..."
+    $items   = @(Get-ChildItem -LiteralPath $temp -Force -ErrorAction SilentlyContinue)
+    $deleted = 0; $skipped = 0; [long]$freed = 0
+    foreach ($item in $items) {
+        # Never delete the folder this tool is running from (e.g. run out of a zip in Temp)
+        $full = $item.FullName.TrimEnd('\') + '\'
+        if (($ScriptDir.TrimEnd('\') + '\').StartsWith($full, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $size = 0
+        try {
+            if ($item.PSIsContainer) {
+                $size = (Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            } else { $size = $item.Length }
+        } catch {}
+        try {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+            $deleted++; if ($size) { $freed += $size }
+        } catch {
+            # In use or access denied: leave it. A folder may be partly emptied.
+            $skipped++
+        }
+    }
+    $mb = [math]::Round($freed / 1MB, 1)
+    Write-Host "Deleted $deleted item(s), freed about $mb MB."
+    if ($skipped -gt 0) { Write-Host "Skipped $skipped item(s) that are in use (close open programs and run again to remove them)." }
+    return "success"
+}
+function Revert_delete_temp_files {
+    Write-Host "Deleted temp files can't be restored -- nothing to revert."
+    return "success"
+}
+
+# ── Enable Volume Shadow Copy + Daily Snapshots ───────────────────────────────
+# Sets the VSS service to Automatic and starts it, turns on System Protection
+# for C:, and registers SYSTEM scheduled tasks:
+#   VSS-Task-Daily       10:00 PM  daily restore point (System Restore)
+#   VSS-Task-Daily-<X>   10:05 PM  daily shadow copy of drive X: (one per drive)
+# Both tasks run once right away. WMIC is gone from current Windows 11, so the
+# tasks run PowerShell (Checkpoint-Computer / Win32_ShadowCopy.Create) instead.
+# Revert removes the tasks and sets VSS back to Manual (the Windows default);
+# System Protection and existing restore points/shadow copies are left alone.
+$Script:VssDrives         = @("C")          # drive letters that get a daily shadow copy task
+$Script:VssRestoreTask    = "VSS-Task-Daily"
+$Script:VssRestoreTime    = "10:00pm"
+$Script:VssShadowTime     = "10:05pm"
+function Get-VssDriveTaskName([string]$Letter) { return "VSS-Task-Daily-$Letter" }
+function New-VssTaskAction([string]$Command) {
+    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+    return New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc"
+}
+function Scan_enable_vss {
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction Stop
+        if ($svc.StartMode -ne "Auto") { return "not-applied" }
+        $names = @($Script:VssRestoreTask) + @($Script:VssDrives | ForEach-Object { Get-VssDriveTaskName $_ })
+        foreach ($n in $names) {
+            if (-not (Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue)) { return "not-applied" }
+        }
+        return "applied"
+    } catch { return "error" }
+}
+function Apply_enable_vss {
+    $ok = $true
+    try {
+        Set-Service -Name VSS -StartupType Automatic -ErrorAction Stop
+        Start-Service -Name VSS -ErrorAction Stop
+        Write-Host "Volume Shadow Copy service set to Automatic and started."
+    } catch { Write-Host "ERROR: Could not configure the VSS service: $($_.Exception.Message)"; return "error" }
+
+    try {
+        Enable-ComputerRestore -Drive "$($env:SystemDrive)\" -ErrorAction Stop
+        Write-Host "System Protection turned on for $($env:SystemDrive)."
+    } catch { Write-Host "ERROR: Could not turn on System Protection: $($_.Exception.Message)"; $ok = $false }
+
+    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings  = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $tasks = @()
+    $tasks += [PSCustomObject]@{
+        Name = $Script:VssRestoreTask; At = $Script:VssRestoreTime
+        Cmd  = "Checkpoint-Computer -Description ('SystemRestore-' + (Get-Date -Format 'yyyy-MM-dd')) -RestorePointType MODIFY_SETTINGS"
+        Desc = "AutoConfigTool: daily System Restore point"
+    }
+    foreach ($d in $Script:VssDrives) {
+        $tasks += [PSCustomObject]@{
+            Name = (Get-VssDriveTaskName $d); At = $Script:VssShadowTime
+            Cmd  = "Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = '$($d):\'; Context = 'ClientAccessible' }"
+            Desc = "AutoConfigTool: daily shadow copy of $($d):"
+        }
+    }
+    foreach ($t in $tasks) {
+        try {
+            Register-ScheduledTask -TaskName $t.Name -Description $t.Desc -Trigger (New-ScheduledTaskTrigger -Daily -At $t.At) `
+                -Action (New-VssTaskAction $t.Cmd) -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName $t.Name -ErrorAction Stop
+            Write-Host "Scheduled task $($t.Name) created (daily at $($t.At)) and started once now."
+        } catch { Write-Host "ERROR: Could not create task $($t.Name): $($_.Exception.Message)"; $ok = $false }
+    }
+    if ($ok) { return "success" } else { return "error" }
+}
+function Revert_enable_vss {
+    $ok = $true
+    $names = @($Script:VssRestoreTask) + @($Script:VssDrives | ForEach-Object { Get-VssDriveTaskName $_ })
+    foreach ($n in $names) {
+        try {
+            if (Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction Stop
+                Write-Host "Scheduled task $n removed."
+            }
+        } catch { Write-Host "ERROR: Could not remove task $($n): $($_.Exception.Message)"; $ok = $false }
+    }
+    try {
+        Set-Service -Name VSS -StartupType Manual -ErrorAction Stop
+        Write-Host "Volume Shadow Copy service set back to Manual. System Protection and existing restore points were left as they are."
+    } catch { Write-Host "ERROR: Could not set the VSS service to Manual: $($_.Exception.Message)"; $ok = $false }
     if ($ok) { return "success" } else { return "error" }
 }
 
@@ -2267,20 +2480,20 @@ function Remove-LegacyPolicyValues {
 function Get-TaskList {
     return @(
         # ── Browser Policies ──────────────────────────────────────────────────
-        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge, Firefox, Opera, Brave"; group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser" },
-        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser" },
-        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser" },
+        [PSCustomObject]@{ id="ublock_all_browsers";        name="Force Install uBlock Origin";          description="Force-installs uBlock Origin in Chrome, Edge and Brave, plus Firefox if installed. Opera has no policy support, so it gets a link to install it by hand"; group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_chrome_reporter";    name="Block Chrome Software Reporter";       description="Prevents Chrome's software_reporter_tool.exe from running"; group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_chrome_background";  name="Disable Chrome Background Mode";       description="Prevents Chrome from running in the background when closed"; group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_edge_background";    name="Disable Edge Background Mode";         description="Prevents Edge from running in the background when closed";  group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_chrome_notifications"; name="Disable Chrome Notifications";       description="Blocks Chrome from showing web push notifications";          group="Browser"; tab="optimize" },
+        [PSCustomObject]@{ id="disable_edge_notifications";   name="Disable Edge Notifications";         description="Blocks Edge from showing web push notifications";            group="Browser"; tab="optimize" },
         # ── Software ──────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="install_chrome";        name="Install Google Chrome";                   description="Installs Google Chrome via winget";                          group="Software" },
         [PSCustomObject]@{ id="install_acrobat";       name="Install Adobe Acrobat Reader";            description="Installs Adobe Acrobat Reader (64-bit) via winget";          group="Software" },
         [PSCustomObject]@{ id="install_vlc";           name="Install VLC Media Player";                description="Installs VLC via winget";                                    group="Software" },
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
-        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true },
-        [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
+        [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
+        [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
@@ -2288,24 +2501,30 @@ function Get-TaskList {
         [PSCustomObject]@{ id="notif_show_all_icons";  name="Always Show All Tray Icons";             description="Disables auto-hide in the notification area";                group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="hide_people_button";    name="Hide People Button from Taskbar";        description="Removes the People button from the taskbar";                 group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_task_view";     name="Disable Task View Button";               description="Hides the Task View button from the taskbar";                group="Taskbar"; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_widgets";       name="Remove Widgets";                         description="Removes the Widgets app (Windows Web Experience Pack), which also removes its taskbar button. Revert reinstalls it from the Microsoft Store"; group="Taskbar"; win11Only=$true },
+        [PSCustomObject]@{ id="disable_widgets";       name="Remove Widgets";                         description="Removes the Widgets app (Windows Web Experience Pack), which also removes its taskbar button. Revert reinstalls it from the Microsoft Store"; group="Taskbar"; win11Only=$true; tab="optimize" },
         [PSCustomObject]@{ id="explorer_full_path";    name="Show Full Path in Title Bar";            description="Displays the full folder path in Explorer's title bar";      group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="show_file_extensions";  name="Show File Extensions";                   description="Makes Explorer show extensions for all known file types";    group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_ribbon";       name="Expand Explorer Ribbon";                 description="Keeps the Explorer ribbon expanded by default";              group="Explorer"; hasHkcu=$true },
         [PSCustomObject]@{ id="explorer_copy_dialog";  name="Expand Copy Dialog";                     description="Shows detailed progress in file copy/move dialogs";          group="Explorer"; hasHkcu=$true },
+        # ── Start Menu ────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Show Recommended Files in Start"; description="Turns off 'Show recommended files in Start, recent files in File Explorer, and items in Jump Lists'"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Tips, Shortcuts & New App Recs"; description="Turns off 'Show recommendations for tips, shortcuts, new apps, and more' in Start"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Show Mobile Device in Start";   description="Turns off 'Show mobile device in Start' (the Phone Link panel)"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: Categories to List (25H2+)"; description="Switches the All apps section of Start from Category view to List view. Takes effect after Explorer restarts or you sign out (Windows 11 25H2 or later)"; group="Start Menu"; win11Only=$true; hasHkcu=$true },
         # ── Privacy & Telemetry ───────────────────────────────────────────────
-        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true },
+        [PSCustomObject]@{ id="disable_resume";        name="Disable Cross-Device Resume";            description="Turns off the Win11 Resume / Phone Link handoff feature (IsResumeAllowed=0, IsOneDriveResumeAllowed=0) and the Resume button in Taskbar settings"; group="Privacy"; win11Only=$true; hasHkcu=$true; tab="optimize" },
         [PSCustomObject]@{ id="disable_win_tips";           name="Disable Windows Tips & Suggestions";    description="Turns off Get tips, tricks and suggestions notifications"; group="Privacy"; hasHkcu=$true },
         [PSCustomObject]@{ id="disable_start_suggestions";  name="Disable Start Menu App Suggestions";   description="Removes suggested apps from the Start menu";               group="Privacy"; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_recommended";  name="Disable Recommended Files in Start";   description="Hides recently opened files from the Start menu Recommended section"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_tip_recs";     name="Disable Start Tip/Shortcut/App Recs";  description="Turns off recommendations for tips, shortcuts, and new apps in Start"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_start_mobile";       name="Disable Mobile Device in Start";       description="Hides the Phone Link / mobile device card from the Start menu"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="start_list_view";            name="Start Menu: List View (25H2+)";        description="Switches Start menu app list to List view, disabling category grouping (requires Windows 11 25H2 or later)"; group="Privacy"; win11Only=$true; hasHkcu=$true },
-        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy" },
+        [PSCustomObject]@{ id="disable_telemetry";          name="Disable Telemetry & DiagTrack";        description="Turns off optional diagnostic data (same as the Settings toggle) and disables the DiagTrack service"; group="Privacy"; tab="optimize" },
         [PSCustomObject]@{ id="update_semi_annual";         name="Updates: Semi-Annual Channel";         description="Sets Windows Update to Semi-Annual Channel (Targeted)";    group="Privacy" },
         # ── System ────────────────────────────────────────────────────────────
+        # ── Backup ────────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="enable_vss";                 name="Enable Volume Shadow Copy (C:)";       description="Sets VSS to Automatic, turns on System Protection for C:, and adds SYSTEM tasks for a daily restore point (10:00 PM) and a daily C: shadow copy (10:05 PM). Both run once right away"; group="Backup"; tab="optimize" },
+        # ── Cleanup ───────────────────────────────────────────────────────────
+        [PSCustomObject]@{ id="delete_temp_files";          name="Clear Temp Files (Optional)";          description="Deletes everything in the signed-in user's %TEMP% folder. Files in use are skipped. Runs each time it is checked and applied"; group="Cleanup"; noScan=$true; optional=$true; badge="Runs when applied (no scan)"; tab="optimize" },
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
-        [PSCustomObject]@{ id="power_high_performance";     name="High Performance Power + No Hibernate"; description="High Perf plan, disk timeout=0, hibernation disabled";    group="System" }
+        [PSCustomObject]@{ id="power_high_performance";     name="High Performance (Optional)";          description="Switches to the High Performance power plan and turns off the disk sleep timeout"; group="System"; optional=$true },
+        [PSCustomObject]@{ id="disable_hibernate";          name="No Hibernate (Optional)";              description="Turns off hibernation (removes hiberfil.sys; also turns off Fast Startup)"; group="System"; optional=$true }
     )
 }
 
@@ -2565,12 +2784,13 @@ $GroupControls = @{}   # groupKey -> @{ Header=panel; Checkbox=cb; Arrow=lbl; Ca
 $TaskGroupKey  = @{}   # taskId   -> groupKey ("<tabKey>|<groupName>", or "" when the task has no group)
 
 # Left-hand task tabs, in display order. A task picks its tab with an
-# optional tab="config|install|remove" property; without one, install_*
-# tasks go to App Install and everything else to Configuration.
+# optional tab="config|optimize|install|remove" property; without one,
+# install_* tasks go to Install and everything else to Configure.
 $TabDefs = @(
-    [PSCustomObject]@{ Key = "config";  Title = "Configuration"; Empty = "No configuration tasks." }
-    [PSCustomObject]@{ Key = "install"; Title = "App Install";   Empty = "No app install tasks." }
-    [PSCustomObject]@{ Key = "remove";  Title = "App Removal";   Empty = "No app removal tasks yet." }
+    [PSCustomObject]@{ Key = "config";   Title = "Configure"; Empty = "No configuration tasks." }
+    [PSCustomObject]@{ Key = "optimize"; Title = "Optimize";  Empty = "No optimization tasks yet." }
+    [PSCustomObject]@{ Key = "install";  Title = "Install";   Empty = "No app install tasks." }
+    [PSCustomObject]@{ Key = "remove";   Title = "Remove";    Empty = "No app removal tasks yet." }
 )
 $TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
 $TabButtons = @{}   # tabKey -> tab strip button
@@ -2670,7 +2890,7 @@ function Select-TaskTab {
             $pnl.Visible = $false
         }
     }
-    # Tabs other than Configuration are scanned the first time they are opened
+    # Tabs not scanned at startup are scanned the first time they are opened
     if ($Form -and $Form.Visible) { Invoke-TabScanIfNeeded }
 }
 
@@ -2831,7 +3051,7 @@ foreach ($td in $TabDefs) {
     $btnTab.Tag       = $td.Key
     $btnTab.FlatStyle = "Flat"
     $btnTab.Font      = $fontBold
-    $btnTab.Size      = New-Object System.Drawing.Size(118, 28)
+    $btnTab.Size      = New-Object System.Drawing.Size(104, 28)
     $btnTab.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 4, 0)
     $btnTab.Cursor    = "Hand"
     $btnTab.Add_Click({ param($s, $e) Select-TaskTab -Tab $s.Tag })
@@ -2853,27 +3073,24 @@ $pnlToolbar.Dock      = "Fill"
 $pnlToolbar.BackColor = $clrBg
 $leftLayout.Controls.Add($pnlToolbar, 0, 2)
 
-$btnSelectAll = New-Object System.Windows.Forms.Button
-$btnSelectAll.Text      = "Check Tab"
-$btnSelectAll.FlatStyle = "Flat"
-$btnSelectAll.FlatAppearance.BorderColor = $clrBorder
-$btnSelectAll.BackColor = $clrCard
-$btnSelectAll.ForeColor = $clrText
-$btnSelectAll.Font      = $fontSmall
-$btnSelectAll.Size      = New-Object System.Drawing.Size(80, 26)
-$btnSelectAll.Location  = New-Object System.Drawing.Point(0, 5)
-$pnlToolbar.Controls.Add($btnSelectAll)
-
-$btnSelectNone = New-Object System.Windows.Forms.Button
-$btnSelectNone.Text      = "Uncheck Tab"
-$btnSelectNone.FlatStyle = "Flat"
-$btnSelectNone.FlatAppearance.BorderColor = $clrBorder
-$btnSelectNone.BackColor = $clrCard
-$btnSelectNone.ForeColor = $clrText
-$btnSelectNone.Font      = $fontSmall
-$btnSelectNone.Size      = New-Object System.Drawing.Size(80, 26)
-$btnSelectNone.Location  = New-Object System.Drawing.Point(86, 5)
-$pnlToolbar.Controls.Add($btnSelectNone)
+# Toolbar buttons act on the tab that is showing. "Recommended" checks every
+# task except the ones flagged optional=$true, and unchecks those.
+function New-ToolbarButton([string]$Text, [int]$X) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $Text
+    $b.FlatStyle = "Flat"
+    $b.FlatAppearance.BorderColor = $clrBorder
+    $b.BackColor = $clrCard
+    $b.ForeColor = $clrText
+    $b.Font      = $fontSmall
+    $b.Size      = New-Object System.Drawing.Size(120, 26)
+    $b.Location  = New-Object System.Drawing.Point($X, 5)
+    $pnlToolbar.Controls.Add($b)
+    return $b
+}
+$btnCheckRecommended = New-ToolbarButton "Check Recommended" 0
+$btnSelectAll        = New-ToolbarButton "Check All"         126
+$btnSelectNone       = New-ToolbarButton "Uncheck All"       252
 
 # ── RIGHT panel layout ────────────────────────────────────────────────────────
 $rightLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -3146,7 +3363,8 @@ foreach ($task in $Tasks) {
     $card.Controls.Add($lblDesc)
 
     $lblBadge = New-Object System.Windows.Forms.Label
-    $lblBadge.Text      = if ($noScan) { "Install only (no scan)" } else { Get-ScanLabel "" }
+    $lblBadge.Text      = if ($task.PSObject.Properties["badge"] -and $task.badge) { $task.badge }
+                          elseif ($noScan) { "Install only (no scan)" } else { Get-ScanLabel "" }
     $lblBadge.Font      = $fontSmall
     $lblBadge.ForeColor = if ($noScan) { $clrSubtext } else { $clrUnknown }
     $lblBadge.Location  = New-Object System.Drawing.Point(40, 45)
@@ -3188,7 +3406,7 @@ foreach ($task in $Tasks) {
     $TabCardY[$tabKey] = $cardY
 }
 
-# Placeholder text for tabs with no tasks (App Removal for now)
+# Placeholder text for tabs with no tasks (Remove for now)
 foreach ($td in $TabDefs) {
     $pnl = $TabScroll[$td.Key]
     if ($pnl.Controls.Count -eq 0) {
@@ -3213,7 +3431,7 @@ function Invoke-ScanAll {
     $counts = [PSCustomObject]@{ Applied = 0; Pending = 0; Errors = 0 }
     # Only the listed tabs are scanned (default: every tab scanned so far plus
     # the one showing). Unopened tabs wait until the user opens them, which
-    # keeps slow winget checks for App Install out of startup.
+    # keeps slow winget checks for Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
     $directHkcu = Test-HkcuDirectRead
@@ -3329,11 +3547,19 @@ function Invoke-TabScanIfNeeded {
     $tab = $Script:ActiveTab
     if ($Script:ScannedTabs[$tab]) { return }
     $hasTasks = @($VisibleTasks | Where-Object { (Get-TaskTab $_) -eq $tab }).Count -gt 0
-    if (-not $hasTasks) { $Script:ScannedTabs[$tab] = $true; return }
+    $title = ($TabDefs | Where-Object { $_.Key -eq $tab }).Title
+    if (-not $hasTasks) {
+        # Same first-open message as the other tabs, so every tab behaves alike
+        $Script:ScannedTabs[$tab] = $true
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("`r`nOpened $title tab: no tasks to scan yet.`r`n")
+        $txtOutput.ScrollToCaret()
+        $lblStatus.Text = "$title scan: no tasks"; $lblStatus.ForeColor = $clrSubtext
+        return
+    }
 
     $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false
-    $title = ($TabDefs | Where-Object { $_.Key -eq $tab }).Title
     $txtOutput.SelectionColor = $clrSubtext
     $txtOutput.AppendText("`r`nOpened $title tab, scanning it now...`r`n")
     $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @($tab)
@@ -3353,13 +3579,18 @@ function Invoke-TabScanIfNeeded {
 # =============================================================================
 # Check / Uncheck only affect the tab that is showing. Group checkboxes
 # follow automatically through each item checkbox's CheckedChanged handler.
+function Test-TaskOptional($Task) {
+    return [bool]($Task.PSObject.Properties["optional"] -and $Task.optional)
+}
 function Set-ActiveTabChecks {
-    param([bool]$Checked)
+    param([bool]$Checked, [switch]$RecommendedOnly)
     foreach ($task in $VisibleTasks) {
         if ((Get-TaskTab $task) -ne $Script:ActiveTab) { continue }
-        if ($CheckBoxes[$task.id]) { $CheckBoxes[$task.id].Checked = $Checked }
+        if (-not $CheckBoxes[$task.id]) { continue }
+        $CheckBoxes[$task.id].Checked = if ($RecommendedOnly) { -not (Test-TaskOptional $task) } else { $Checked }
     }
 }
+$btnCheckRecommended.Add_Click({ Set-ActiveTabChecks -Checked $true -RecommendedOnly })
 $btnSelectAll.Add_Click({  Set-ActiveTabChecks -Checked $true  })
 $btnSelectNone.Add_Click({ Set-ActiveTabChecks -Checked $false })
 $btnClear.Add_Click({ $txtOutput.Clear() })
@@ -3606,7 +3837,7 @@ $Form.Add_Shown({
         $txtOutput.AppendText("Settings take full effect after the next sign-out or restart. Re-apply any of those tasks below to use the new method.`r`n`r`n")
     }
 
-    # Only the Configuration tab is scanned at startup; the other tabs scan when opened
+    # Only Configure is scanned at startup; every other tab scans the first time it is opened
     $Script:ScanBusy = $true
     $btnScan.Enabled = $false; $btnApply.Enabled = $false
     $counts  = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("config")
