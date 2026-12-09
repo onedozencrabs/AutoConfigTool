@@ -2724,8 +2724,14 @@ function Remove-LegacyPolicyValues {
 # WHEN IT FAILS, a dialog offers, per app:
 #   Force remove        -> end its programs; delete its services, Run entries,
 #                          Startup shortcuts, scheduled tasks, Start
-#                          menu/desktop shortcuts, folders and Programs and
-#                          Features entries. Files in use go at next restart.
+#                          menu/desktop shortcuts, program folders and Programs
+#                          and Features entries. Files in use go at next
+#                          restart. Folders with no program left (settings,
+#                          logs) are kept and reported as traces.
+#
+# TRACES (Get-TargetTraces): folders with no program left and Windows
+# Prefetch entries show an app was here before. They don't count as found;
+# the card turns amber and the scan output lists them.
 #   Remove from startup -> delete its Run entries, Startup shortcuts and
 #                          scheduled tasks; set its services to Manual.
 # The same dialog is on each Remove card's right-click menu.
@@ -3107,7 +3113,7 @@ function Remove-FolderHard([string]$Folder) {
 $Script:ArpCache  = $null; $Script:ArpCacheTime = [datetime]::MinValue
 $Script:SvcCache  = $null; $Script:SvcCacheTime = [datetime]::MinValue
 function Clear-RemoveCaches([switch]$Deep) {
-    $Script:ArpCache = $null; $Script:SvcCache = $null
+    $Script:ArpCache = $null; $Script:SvcCache = $null; $Script:TraceDirCache = $null; $Script:PrefetchCache = $null
     if ($Deep) { $Script:DeepHits = $null }   # forget deep scan hits (nothing calls this today; Deep Scan replaces them)
 }
 $Script:RemoveEvidence = @{}   # target id -> list of "what was found" lines (Write-RemoveEvidence)
@@ -3432,9 +3438,24 @@ function Write-RemoveEvidence {
     } else {
         $txtOutput.AppendText("Quick scan only. Click Deep Scan to also find renamed or hidden copies (takes a few minutes).`r`n")
     }
+    $traced = @($Script:RemoveTargets | Where-Object { @($Script:RemoveTraces[$_.Id]).Count -gt 0 })
+    if ($traced.Count -gt 0) {
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("`r`nTraces of past installs (logs and leftovers are left in place):`r`n")
+        foreach ($t in $traced) {
+            $tr = @($Script:RemoveTraces[$t.Id])
+            $txtOutput.SelectionColor = $clrWarn
+            $txtOutput.AppendText("  $($t.Name):`r`n")
+            $txtOutput.SelectionColor = $clrText
+            foreach ($line in ($tr | Select-Object -First 10)) { $txtOutput.AppendText("    - $line`r`n") }
+            if ($tr.Count -gt 10) { $txtOutput.AppendText("    ... and $($tr.Count - 10) more (see the log)`r`n") }
+            foreach ($line in $tr) { Write-Log "Remove scan trace [$($t.Id)]: $line" }
+        }
+    }
     if ($found.Count -eq 0) {
         $txtOutput.SelectionColor = $clrSuccess
-        $txtOutput.AppendText("None of the listed apps were found.`r`n")
+        $txtOutput.AppendText("None of the listed apps are installed.`r`n")
+        $txtOutput.ScrollToCaret()
         return
     }
     $txtOutput.SelectionColor = $clrWarn
@@ -3449,6 +3470,79 @@ function Write-RemoveEvidence {
         foreach ($line in $ev) { Write-Log "Remove scan [$($t.Id)]: $line" }
     }
     $txtOutput.ScrollToCaret()
+}
+
+# ── Traces of past installs ───────────────────────────────────────────────────
+# Folders that belong to an app but no longer hold a program (settings, logs,
+# e.g. %APPDATA%\AnyDesk or UltraViewer's log folder) and Windows Prefetch
+# entries (written each time a program runs) show an app was installed or run
+# here before. They don't count as "found" and are never deleted (logs are
+# kept as evidence); the card and the scan output list them.
+# Folder names are matched against the target's FileRx (or Rx), one and two
+# levels deep in Program Files, ProgramData and every profile's AppData
+# (Local, Roaming, LocalLow), plus the target's own Folders.
+$Script:TraceDirCache  = $null
+$Script:PrefetchCache  = $null
+$Script:RemoveTraces   = @{}   # target id -> list of trace lines
+
+function Get-TraceDirCandidates {
+    if ($Script:TraceDirCache) { return $Script:TraceDirCache }
+    $pf   = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $roots = @($pf, ${env:ProgramFiles(x86)}, $env:ProgramData)
+    foreach ($prof in Get-UserProfilePaths) { $roots += @("$prof\AppData\Local", "$prof\AppData\Roaming", "$prof\AppData\LocalLow") }
+    $list = [System.Collections.Generic.List[System.IO.DirectoryInfo]]::new()
+    foreach ($r in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not [System.IO.Directory]::Exists($r)) { continue }
+        try {
+            foreach ($d1 in (New-Object System.IO.DirectoryInfo($r)).GetDirectories()) {
+                if ($d1.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                $list.Add($d1)
+                try { foreach ($d2 in $d1.GetDirectories()) { if (-not ($d2.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $list.Add($d2) } } } catch {}
+            }
+        } catch {}
+    }
+    $Script:TraceDirCache = $list
+    return $list
+}
+
+function Get-PrefetchEntries {
+    if ($Script:PrefetchCache) { return $Script:PrefetchCache }
+    $Script:PrefetchCache = @(Get-ChildItem -LiteralPath "$env:SystemRoot\Prefetch" -Filter *.pf -File -ErrorAction SilentlyContinue |
+        ForEach-Object { [PSCustomObject]@{ Exe = ($_.Name -replace '-[0-9A-F]{8}\.pf$', ''); LastRun = $_.LastWriteTime } })
+    return $Script:PrefetchCache
+}
+
+function Test-FolderHasProgram([string]$Folder) {
+    return @(Get-ChildItem -LiteralPath $Folder -Filter *.exe -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
+}
+
+# Trace lines for one target (folders without a program, Prefetch entries)
+function Get-TargetTraces($Target, $Found) {
+    $rx = if ($Target.FileRx) { $Target.FileRx } else { $Target.Rx }
+    $lines = @()
+    $dirs = @($Found.Folders | Where-Object { $Found.ProgramFolders -notcontains $_ })
+    if ($rx) {
+        foreach ($d in (Get-TraceDirCandidates)) {
+            if ($d.Name -notmatch $rx) { continue }
+            if ($dirs -contains $d.FullName -or $Found.ProgramFolders -contains $d.FullName) { continue }
+            # a subfolder of one already listed adds nothing
+            if (@($dirs | Where-Object { $d.FullName.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+            if (-not [System.IO.Directory]::Exists($d.FullName) -or (Test-FolderHasProgram $d.FullName)) { continue }
+            $dirs += $d.FullName
+        }
+    }
+    foreach ($d in $dirs) {
+        $when = ""; try { $when = (Get-Item -LiteralPath $d -Force -ErrorAction Stop).LastWriteTime.ToString("yyyy-MM-dd") } catch {}
+        $lines += "Leftover folder (no program in it, left in place): $d" + $(if ($when) { " (last changed $when)" } else { "" })
+    }
+    $pfRx = if ($Target.ProcRx) { $Target.ProcRx } else { $rx }
+    if ($pfRx) {
+        foreach ($p in (Get-PrefetchEntries)) {
+            $base = $p.Exe -replace '\.EXE$', ''
+            if ($base -match $pfRx -or ($rx -and $base -match $rx)) { $lines += "Ran on this PC: $($p.Exe), last run $($p.LastRun.ToString('yyyy-MM-dd HH:mm')) (Windows Prefetch)" }
+        }
+    }
+    return $lines
 }
 
 function Find-RemoveTarget($Target) {
@@ -3522,6 +3616,7 @@ function Scan-RemoveTarget([string]$Id) {
     $f = Find-RemoveTarget $t
     $Script:RemoveFound[$Id] = $f.Summary
     $Script:RemoveEvidence[$Id] = $f.Evidence
+    $Script:RemoveTraces[$Id]   = @(Get-TargetTraces $t $f)
     if ($f.Found) { return "applied" } else { return "not-applied" }
 }
 
@@ -3737,8 +3832,14 @@ function Remove-TargetForcibly([string]$Id) {
         catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
     }
 
+    # Only folders that still hold a program are deleted; data-only folders
+    # (settings, logs) are left in place as a record and listed as traces.
     $folderFail = $false
-    foreach ($folder in $folders) { if (-not (Remove-FolderHard $folder)) { $folderFail = $true } }
+    foreach ($folder in $folders) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        if (-not (Test-FolderHasProgram $folder)) { Write-RemoveLine "Left $folder in place (no program in it, only data/logs)." $clrSubtext; continue }
+        if (-not (Remove-FolderHard $folder)) { $folderFail = $true }
+    }
 
     # Copies found by the deep scan outside those folders (renamed or
     # portable copies, installers in Downloads...). Only the file itself is
@@ -4157,7 +4258,16 @@ function Update-CardUI {
         if ($ScanResult -eq "applied" -and $Script:RemoveFound[$tid]) {
             $cc.StatusBadge.Text = "Found: $($Script:RemoveFound[$tid])"
         }
-        if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
+        if ($ScanResult -eq "not-applied") {
+            $cc.Checkbox.Checked = $false
+            $tr = @($Script:RemoveTraces[$tid])
+            if ($tr.Count -gt 0) {
+                # Not installed, but it was here before
+                $cc.StatusBadge.Text      = "Not installed, but $($tr.Count) trace(s) of a past install (see output)"
+                $cc.StatusBadge.ForeColor = $clrWarn
+                $cc.Accent.BackColor      = $clrWarn
+            }
+        }
     } else {
         if ($ScanResult -eq "applied")     { $cc.Checkbox.Checked = $true  }
         if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
