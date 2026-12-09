@@ -2685,8 +2685,10 @@ function Remove-LegacyPolicyValues {
 }
 
 # =============================================================================
-# APP REMOVAL  (Remove tab)
+# APP REMOVAL  (Remove tab)  --  BETA
 # =============================================================================
+# The tab is labelled "Remove (Beta)" and every scan prints a beta notice
+# (Write-RemoveEvidence). Drop both once it has been proven on real PCs.
 # Each entry in $Script:RemoveTargets becomes a card on the Remove tab
 # (task id remove_<Id>), grouped as Remote Access / Browsers / Other.
 # On the Remove tab a checked box means "act on this app" (not "active").
@@ -3433,6 +3435,8 @@ function Get-DeepScanHits {
 function Write-RemoveEvidence {
     if (-not $txtOutput) { return }
     $found = @($Script:RemoveTargets | Where-Object { $Script:RemoveEvidence[$_.Id] -and $Script:RemoveEvidence[$_.Id].Count -gt 0 })
+    $txtOutput.SelectionColor = $clrWarn
+    $txtOutput.AppendText("The Remove tab is in BETA: check what it found before you apply, and report anything it misses or gets wrong.`r`n")
     $txtOutput.SelectionColor = $clrSubtext
     if ($Script:DeepScanTime) {
         $txtOutput.AppendText("Includes deep scan results from $($Script:DeepScanTime.ToString('h:mm tt')) (click Deep Scan to search again).`r`n")
@@ -4233,7 +4237,7 @@ $TabDefs = @(
     [PSCustomObject]@{ Key = "config";   Title = "Configure"; Empty = "No configuration tasks." }
     [PSCustomObject]@{ Key = "optimize"; Title = "Optimize";  Empty = "No optimization tasks yet." }
     [PSCustomObject]@{ Key = "install";  Title = "Install";   Empty = "No app install tasks." }
-    [PSCustomObject]@{ Key = "remove";   Title = "Remove";    Empty = "No app removal tasks." }
+    [PSCustomObject]@{ Key = "remove";   Title = "Remove (Beta)"; Empty = "No app removal tasks." }
 )
 $TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
 $TabButtons = @{}   # tabKey -> tab strip button
@@ -4537,7 +4541,7 @@ foreach ($td in $TabDefs) {
     $btnTab.Tag       = $td.Key
     $btnTab.FlatStyle = "Flat"
     $btnTab.Font      = $fontBold
-    $btnTab.Size      = New-Object System.Drawing.Size(104, 28)
+    $btnTab.Size      = New-Object System.Drawing.Size($(if ($td.Key -eq "remove") { 116 } else { 104 }), 28)
     $btnTab.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 4, 0)
     $btnTab.Cursor    = "Hand"
     $btnTab.Add_Click({ param($s, $e) Select-TaskTab -Tab $s.Tag })
