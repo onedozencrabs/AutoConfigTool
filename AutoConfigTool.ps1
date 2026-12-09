@@ -1826,13 +1826,12 @@ function Revert_set_timezone_est {
     return "success"
 }
 
-# ── Power: High Performance + Disable Disk Timeout + Disable Hibernation ─────
+# ── Power: High Performance + Disable Disk Timeout ───────────────────────────
 function Scan_power_high_performance {
     try {
         $active = powercfg /getactivescheme
         $diskAC = (powercfg /query SCHEME_CURRENT SUB_DISK DISKIDLE | Select-String "AC Power Setting Index" | ForEach-Object { $_ -replace '.*0x','' }).Trim()
-        $hibFile = "$env:SystemRoot\hiberfil.sys"
-        if ($active -match "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" -and $diskAC -eq "00000000" -and -not (Test-Path $hibFile)) {
+        if ($active -match "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" -and $diskAC -eq "00000000") {
             return "applied"
         }
         return "not-applied"
@@ -1842,16 +1841,33 @@ function Apply_power_high_performance {
     powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
     powercfg /X /disk-timeout-ac 0
     powercfg /X /disk-timeout-dc 0
-    powercfg /H OFF
-    Write-Host "High Performance plan active; disk timeout disabled; hibernation off."
+    Write-Host "High Performance plan active; disk timeout disabled."
     return "success"
 }
 function Revert_power_high_performance {
     powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e
     powercfg /X /disk-timeout-ac 20
     powercfg /X /disk-timeout-dc 10
+    Write-Host "Balanced plan restored; disk timeout reset."
+    return "success"
+}
+
+# ── Power: Disable Hibernation ────────────────────────────────────────────────
+# powercfg /H OFF also deletes hiberfil.sys and turns off Fast Startup.
+function Scan_disable_hibernate {
+    $v = Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Control\Power" "HibernateEnabled"
+    if ($v -eq 0) { return "applied" } else { return "not-applied" }
+}
+function Apply_disable_hibernate {
+    powercfg /H OFF
+    if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: powercfg /H OFF failed (exit $LASTEXITCODE)."; return "error" }
+    Write-Host "Hibernation off (hiberfil.sys removed)."
+    return "success"
+}
+function Revert_disable_hibernate {
     powercfg /H ON
-    Write-Host "Balanced plan restored; disk timeout reset; hibernation re-enabled."
+    if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: powercfg /H ON failed (exit $LASTEXITCODE)."; return "error" }
+    Write-Host "Hibernation re-enabled."
     return "success"
 }
 
@@ -2477,7 +2493,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
         [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
-        [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office";                description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true },
+        [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
@@ -2505,9 +2521,10 @@ function Get-TaskList {
         # ── Backup ────────────────────────────────────────────────────────────
         [PSCustomObject]@{ id="enable_vss";                 name="Enable Volume Shadow Copy (C:)";       description="Sets VSS to Automatic, turns on System Protection for C:, and adds SYSTEM tasks for a daily restore point (10:00 PM) and a daily C: shadow copy (10:05 PM). Both run once right away"; group="Backup"; tab="optimize" },
         # ── Cleanup ───────────────────────────────────────────────────────────
-        [PSCustomObject]@{ id="delete_temp_files";          name="Delete Temp Files";                    description="Deletes everything in the signed-in user's %TEMP% folder. Files in use are skipped. Runs each time it is checked and applied"; group="Cleanup"; noScan=$true; badge="Runs when applied (no scan)"; tab="optimize" },
+        [PSCustomObject]@{ id="delete_temp_files";          name="Clear Temp Files (Optional)";          description="Deletes everything in the signed-in user's %TEMP% folder. Files in use are skipped. Runs each time it is checked and applied"; group="Cleanup"; noScan=$true; optional=$true; badge="Runs when applied (no scan)"; tab="optimize" },
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
-        [PSCustomObject]@{ id="power_high_performance";     name="High Performance Power + No Hibernate"; description="High Perf plan, disk timeout=0, hibernation disabled";    group="System" }
+        [PSCustomObject]@{ id="power_high_performance";     name="High Performance (Optional)";          description="Switches to the High Performance power plan and turns off the disk sleep timeout"; group="System"; optional=$true },
+        [PSCustomObject]@{ id="disable_hibernate";          name="No Hibernate (Optional)";              description="Turns off hibernation (removes hiberfil.sys; also turns off Fast Startup)"; group="System"; optional=$true }
     )
 }
 
@@ -3056,27 +3073,24 @@ $pnlToolbar.Dock      = "Fill"
 $pnlToolbar.BackColor = $clrBg
 $leftLayout.Controls.Add($pnlToolbar, 0, 2)
 
-$btnSelectAll = New-Object System.Windows.Forms.Button
-$btnSelectAll.Text      = "Check Tab"
-$btnSelectAll.FlatStyle = "Flat"
-$btnSelectAll.FlatAppearance.BorderColor = $clrBorder
-$btnSelectAll.BackColor = $clrCard
-$btnSelectAll.ForeColor = $clrText
-$btnSelectAll.Font      = $fontSmall
-$btnSelectAll.Size      = New-Object System.Drawing.Size(80, 26)
-$btnSelectAll.Location  = New-Object System.Drawing.Point(0, 5)
-$pnlToolbar.Controls.Add($btnSelectAll)
-
-$btnSelectNone = New-Object System.Windows.Forms.Button
-$btnSelectNone.Text      = "Uncheck Tab"
-$btnSelectNone.FlatStyle = "Flat"
-$btnSelectNone.FlatAppearance.BorderColor = $clrBorder
-$btnSelectNone.BackColor = $clrCard
-$btnSelectNone.ForeColor = $clrText
-$btnSelectNone.Font      = $fontSmall
-$btnSelectNone.Size      = New-Object System.Drawing.Size(80, 26)
-$btnSelectNone.Location  = New-Object System.Drawing.Point(86, 5)
-$pnlToolbar.Controls.Add($btnSelectNone)
+# Toolbar buttons act on the tab that is showing. "Recommended" checks every
+# task except the ones flagged optional=$true, and unchecks those.
+function New-ToolbarButton([string]$Text, [int]$X) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $Text
+    $b.FlatStyle = "Flat"
+    $b.FlatAppearance.BorderColor = $clrBorder
+    $b.BackColor = $clrCard
+    $b.ForeColor = $clrText
+    $b.Font      = $fontSmall
+    $b.Size      = New-Object System.Drawing.Size(120, 26)
+    $b.Location  = New-Object System.Drawing.Point($X, 5)
+    $pnlToolbar.Controls.Add($b)
+    return $b
+}
+$btnCheckRecommended = New-ToolbarButton "Check Recommended" 0
+$btnSelectAll        = New-ToolbarButton "Check All"         126
+$btnSelectNone       = New-ToolbarButton "Uncheck All"       252
 
 # ── RIGHT panel layout ────────────────────────────────────────────────────────
 $rightLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -3557,13 +3571,18 @@ function Invoke-TabScanIfNeeded {
 # =============================================================================
 # Check / Uncheck only affect the tab that is showing. Group checkboxes
 # follow automatically through each item checkbox's CheckedChanged handler.
+function Test-TaskOptional($Task) {
+    return [bool]($Task.PSObject.Properties["optional"] -and $Task.optional)
+}
 function Set-ActiveTabChecks {
-    param([bool]$Checked)
+    param([bool]$Checked, [switch]$RecommendedOnly)
     foreach ($task in $VisibleTasks) {
         if ((Get-TaskTab $task) -ne $Script:ActiveTab) { continue }
-        if ($CheckBoxes[$task.id]) { $CheckBoxes[$task.id].Checked = $Checked }
+        if (-not $CheckBoxes[$task.id]) { continue }
+        $CheckBoxes[$task.id].Checked = if ($RecommendedOnly) { -not (Test-TaskOptional $task) } else { $Checked }
     }
 }
+$btnCheckRecommended.Add_Click({ Set-ActiveTabChecks -Checked $true -RecommendedOnly })
 $btnSelectAll.Add_Click({  Set-ActiveTabChecks -Checked $true  })
 $btnSelectNone.Add_Click({ Set-ActiveTabChecks -Checked $false })
 $btnClear.Add_Click({ $txtOutput.Clear() })
