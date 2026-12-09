@@ -31,6 +31,7 @@
 # APPLY CHANGES compares checkbox to last scan:
 #   Unchecked -> user checks   -> Apply_{id}   (enable / install)
 #   Checked   -> user unchecks -> Revert_{id}  (disable / uninstall)
+#                                 (Install tab uninstalls ask first: Yes/No/Cancel)
 #   No delta                   -> skip
 #
 # SCAN  : return "applied" | "not-applied" | "error"
@@ -862,6 +863,7 @@ $Script:AppDetection = @{
         Exes  = @("%ProgramFiles%\VideoLAN\VLC\vlc.exe", "%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe")
         AppPaths = @("vlc.exe")
         Names = @('^VLC media player')
+        UninstallArgs = "/S"   # NSIS silent switch, see Uninstall-FromArp
     }
     "7zip.7zip" = @{
         Exes  = @("%ProgramFiles%\7-Zip\7z.exe", "%ProgramFiles(x86)%\7-Zip\7z.exe")
@@ -882,6 +884,41 @@ $Script:AppDetection = @{
                   "%ProgramFiles(x86)%\Microsoft Office\root\Office16\WINWORD.EXE")
         AppPaths = @("Winword.exe")
         Names = @()
+    }
+    "TheDocumentFoundation.LibreOffice" = @{
+        Exes  = @("%ProgramFiles%\LibreOffice\program\soffice.exe",
+                  "%ProgramFiles(x86)%\LibreOffice\program\soffice.exe")
+        AppPaths = @("soffice.exe")
+        # "LibreOffice 24.8.4.2" etc., not "LibreOffice ... Help Pack"
+        Names = @('^LibreOffice \d+(\.\d+)*$')
+        UninstallArgs = "/qn"   # MSI install; Uninstall-FromArp runs msiexec /x /qn
+    }
+    # winget "portable" packages (zip / single exe): files go under
+    # WinGet\Packages, with links in WinGet\Links and a Programs and Features
+    # entry named after the package. Installed with --scope machine so the
+    # tools are on PATH for every user.
+    "Microsoft.Sysinternals.PsTools" = @{
+        Exes  = @("%ProgramFiles%\WinGet\Links\PsExec.exe",
+                  "%UserProfile%\AppData\Local\Microsoft\WinGet\Links\PsExec.exe")
+        AppPaths = @()
+        Names = @('^PsTools')
+    }
+    "Malwarebytes.AdwCleaner" = @{
+        Exes  = @("%ProgramFiles%\WinGet\Links\adwcleaner.exe",
+                  "%UserProfile%\AppData\Local\Microsoft\WinGet\Links\adwcleaner.exe")
+        AppPaths = @()
+        Names = @('^(Malwarebytes )?AdwCleaner')
+    }
+    "MIDIOX.DesktopRestore" = @{
+        # Not in winget: installed from midiox.com (see Apply_install_desktop_restore).
+        # Scan with -SkipWinget, since winget has no package to look up.
+        Exes  = @()
+        AppPaths = @()
+        Names = @('^Desktop Restore')
+        # Inno Setup (unins000.exe). Its QuietUninstallString is only /SILENT,
+        # which still shows a progress window, so use our own switches.
+        UninstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+        IgnoreQuietString = $true
     }
 }
 
@@ -969,6 +1006,81 @@ function Find-InstalledApp {
     # 4. winget's own view (slow; skipped right after an install attempt)
     if (-not $SkipWinget -and (Test-WingetPackage $PackageId)) { return "winget list" }
     return $null
+}
+
+# ── Uninstall straight from Programs and Features ─────────────────────────────
+# winget uninstall runs the app's own uninstaller, and when it can't match the
+# installed copy to its catalog it doesn't know the silent switch. VLC then
+# opens its NSIS wizard (which starts with an "Installer Language" box and
+# looks like the installer) instead of uninstalling quietly. For apps whose
+# AppDetection entry has UninstallArgs, run the uninstaller listed in
+# Programs and Features directly with the right silent switch:
+#   MsiExec entries -> msiexec /x {GUID} /qn /norestart
+#   other entries   -> QuietUninstallString if present, else
+#                      UninstallString + UninstallArgs
+# NSIS uninstallers return at once and finish in a copy under %TEMP%, so
+# success is judged by the app actually disappearing (polled, up to 3 min).
+# Returns "success", "error", or $null when there is no entry to run (the
+# caller then falls back to winget).
+function Uninstall-FromArp {
+    param([string]$PackageId, [string]$DisplayName)
+    $spec = $Script:AppDetection[$PackageId]
+    if (-not $spec -or -not $spec.UninstallArgs -or $spec.Names.Count -eq 0) { return $null }
+
+    $roots = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+               "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+    $hku = Get-InteractiveHkuRoot
+    if ($hku) { $roots += "$hku\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+    else      { $roots += "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" }
+
+    $ran = 0
+    foreach ($root in $roots) {
+        foreach ($e in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $props = Get-ItemProperty -LiteralPath $e.PSPath -ErrorAction SilentlyContinue
+            $dn = $props.DisplayName
+            if (-not $dn) { continue }
+            if (-not ($spec.Names | Where-Object { $dn -match $_ })) { continue }
+
+            $file = $null; $argStr = $null
+            $us  = "$($props.UninstallString)".Trim()
+            $qus = if ($spec.IgnoreQuietString) { "" } else { "$($props.QuietUninstallString)".Trim() }
+            if ($us -match '(?i)msiexec' -and $us -match '(\{[0-9A-Fa-f\-]{36}\})') {
+                $file = "$env:SystemRoot\System32\msiexec.exe"; $argStr = "/x $($Matches[1]) /qn /norestart"
+            } else {
+                $cmd = if ($qus) { $qus } else { $us }
+                if (-not $cmd) { continue }
+                if ($cmd -match '^\s*"([^"]+)"\s*(.*)$') { $file = $Matches[1]; $argStr = $Matches[2] }
+                elseif ($cmd -match '^\s*(.+?\.exe)\s*(.*)$') { $file = $Matches[1]; $argStr = $Matches[2] }
+                else { continue }
+                if (-not $qus) { $argStr = "$argStr $($spec.UninstallArgs)".Trim() }
+            }
+            $file = [Environment]::ExpandEnvironmentVariables($file)
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+
+            "Running $dn uninstaller: `"$file`" $argStr"
+            try {
+                $p = if ($argStr) { Start-Process -FilePath $file -ArgumentList $argStr -PassThru -ErrorAction Stop }
+                     else         { Start-Process -FilePath $file -PassThru -ErrorAction Stop }
+                while (-not $p.HasExited) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+                $ran++
+            } catch {
+                "Could not start the $dn uninstaller: $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($ran -eq 0) { return $null }
+
+    $deadline = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Find-InstalledApp $PackageId -SkipWinget)) {
+            "$DisplayName uninstalled."
+            return "success"
+        }
+        $until = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+    }
+    "$DisplayName is still installed after its uninstaller ran."
+    return "error"
 }
 
 function Test-AppInstalled {
@@ -1301,6 +1413,15 @@ function Uninstall-WingetPackage {
         "$DisplayName is not installed -- nothing to remove."
         return "success"
     }
+    # Apps with a known silent switch are removed with their own uninstaller
+    # first; winget is the fallback (see Uninstall-FromArp).
+    # Its text lines pass through to the output; its result is kept out of
+    # the stream so an "error" here can't override winget's result.
+    $arp = $null
+    foreach ($line in @(Uninstall-FromArp $PackageId $DisplayName)) {
+        if ("$line" -in "success","error") { $arp = "$line" } else { $line }
+    }
+    if ($arp -eq "success") { return "success" }
     return Invoke-WingetAction "uninstall" $PackageId $DisplayName (@("--silent") + $ExtraArgs) -OutputBox $OutputBox -StatusLabel $StatusLabel
 }
 
@@ -1579,10 +1700,98 @@ function Revert_notepad_classic {
     return "error"
 }
 
+# ── Install PsTools (Sysinternals) ─────────────────────────────────────────────
+function Scan_install_pstools {
+    if (Test-AppInstalled "Microsoft.Sysinternals.PsTools") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_pstools  { return Install-WingetPackage "Microsoft.Sysinternals.PsTools" "PsTools" -ExtraArgs @("--scope","machine") -OutputBox $txtOutput }
+function Revert_install_pstools { return Uninstall-WingetPackage "Microsoft.Sysinternals.PsTools" "PsTools" -OutputBox $txtOutput }
+
+# ── Install AdwCleaner (optional) ─────────────────────────────────────────────
+function Scan_install_adwcleaner {
+    if (Test-AppInstalled "Malwarebytes.AdwCleaner") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_adwcleaner  { return Install-WingetPackage "Malwarebytes.AdwCleaner" "AdwCleaner" -ExtraArgs @("--scope","machine") -OutputBox $txtOutput }
+function Revert_install_adwcleaner { return Uninstall-WingetPackage "Malwarebytes.AdwCleaner" "AdwCleaner" -OutputBox $txtOutput }
+
 # ── Install Microsoft Office (no scan, off by default) ───────────────────────
 function Scan_install_office { return "not-applied" }   # always shows unchecked; user must opt in
 function Apply_install_office  { return Install-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
 function Revert_install_office { return Uninstall-WingetPackage "Microsoft.Office" "Microsoft Office" -OutputBox $txtOutput }
+
+# ── Install Desktop Restore (optional, from midiox.com) ───────────────────────
+# Saves and restores desktop icon positions (right-click the desktop). It is
+# not in winget, so the installer is downloaded from the vendor each time.
+# The installer is Inno Setup (dual x86/x64); /VERYSILENT /SUPPRESSMSGBOXES
+# /NORESTART /SP- installs with no windows at all (same switches as the
+# Chocolatey package). The result is checked afterwards either way.
+$Script:DesktopRestoreUrl = "https://www.midiox.com/zip/DesktopRestoreInstall.exe"
+
+function Scan_install_desktop_restore {
+    if (Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget) { return "applied" } else { return "not-applied" }
+}
+function Apply_install_desktop_restore {
+    Write-Host "Installing Desktop Restore..."
+    $where = Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget
+    if ($where) { "Desktop Restore is already installed ($where) -- skipping install."; return "success" }
+
+    $file = Join-Path $env:TEMP "DesktopRestoreInstall_$([System.IO.Path]::GetRandomFileName()).exe"
+    try {
+        "Downloading $($Script:DesktopRestoreUrl)..."
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add("User-Agent", "AutoConfigTool")
+        try { $wc.DownloadFile($Script:DesktopRestoreUrl, $file) } finally { $wc.Dispose() }
+
+        # Refuse a file whose signature is present but broken (tampered or
+        # corrupted download). Unsigned is allowed: the vendor may not sign.
+        $sig = Get-AuthenticodeSignature -LiteralPath $file
+        if ($sig.Status -eq "Valid") { "Signed by: $($sig.SignerCertificate.Subject)" }
+        elseif ($sig.Status -ne "NotSigned") {
+            "ERROR: The downloaded installer's signature is invalid ($($sig.Status)). Not running it."
+            return "error"
+        }
+
+        "Running the installer silently..."
+        $p = Start-Process -FilePath $file -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -PassThru -ErrorAction Stop
+        while (-not $p.HasExited) { Start-Sleep -Milliseconds 250; [System.Windows.Forms.Application]::DoEvents() }
+        "Installer exited with code $($p.ExitCode)."
+
+        $where = Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget
+        if ($where) { "Desktop Restore installed ($where)."; return "success" }
+        "ERROR: Desktop Restore was not found after the installer finished."
+        "  Try running $($Script:DesktopRestoreUrl) by hand."
+        return "error"
+    } catch {
+        "ERROR: Desktop Restore install failed: $($_.Exception.Message)"
+        return "error"
+    } finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+function Revert_install_desktop_restore {
+    Write-Host "Uninstalling Desktop Restore..."
+    if (-not (Find-InstalledApp "MIDIOX.DesktopRestore" -SkipWinget)) {
+        "Desktop Restore is not installed -- nothing to remove."
+        return "success"
+    }
+    $result = "error"
+    foreach ($line in @(Uninstall-FromArp "MIDIOX.DesktopRestore" "Desktop Restore")) {
+        if ("$line" -in "success","error") { $result = "$line" } else { $line }
+    }
+    if ($result -ne "success") { "ERROR: Desktop Restore could not be removed. Uninstall it from Settings > Apps." }
+    return $result
+}
+
+# ── Install LibreOffice (optional: not checked by Recommended) ────────────────
+function Scan_install_libreoffice {
+    if (Test-AppInstalled "TheDocumentFoundation.LibreOffice") { return "applied" } else { return "not-applied" }
+}
+function Apply_install_libreoffice  { return Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" -OutputBox $txtOutput }
+function Revert_install_libreoffice { return Uninstall-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" -OutputBox $txtOutput }
 
 # ── Search Box: hide ─────────────────────────────────────────────────────────
 # 0=Hidden 1=Icon 2=Box  -- desired: 0 (hidden). Same value as Settings >
@@ -2493,7 +2702,11 @@ function Get-TaskList {
         [PSCustomObject]@{ id="install_7zip";          name="Install 7-Zip";                           description="Installs 7-Zip via winget";                                  group="Software" },
         [PSCustomObject]@{ id="install_zoom";          name="Install Zoom";                            description="Installs Zoom via winget";                                   group="Software" },
         [PSCustomObject]@{ id="notepad_classic";       name="Notepad: Classic Behavior";               description="Sets Windows 11 Notepad to start a new session, open files in a new window, and turn off formatting, recent files, autocorrect, spell check and writing tools (AI). Close Notepad first."; group="Software"; win11Only=$true; tab="optimize" },
+        [PSCustomObject]@{ id="install_pstools";       name="Install PsTools";                         description="Installs the Sysinternals PsTools suite (PsExec, PsKill, PsInfo...) via winget, on PATH for all users"; group="Software" },
+        [PSCustomObject]@{ id="install_adwcleaner";    name="Install AdwCleaner (Optional)";           description="Installs Malwarebytes AdwCleaner (adware and junkware scanner) via winget (off by default)"; group="Software"; optional=$true },
         [PSCustomObject]@{ id="install_office";        name="Install Microsoft Office (Optional)";     description="Installs Microsoft Office via winget (off by default)";      group="Software"; noScan=$true; optional=$true },
+        [PSCustomObject]@{ id="install_libreoffice";   name="Install LibreOffice (Optional)";          description="Installs LibreOffice, a free office suite, via winget (off by default)"; group="Software"; optional=$true },
+        [PSCustomObject]@{ id="install_desktop_restore"; name="Install Desktop Restore (Optional)";    description="Installs Desktop Restore from midiox.com, which saves and restores desktop icon positions from the desktop right-click menu (off by default)"; group="Software"; optional=$true },
         # ── Taskbar & Explorer ────────────────────────────────────────────────
         [PSCustomObject]@{ id="taskbar_left_align";    name="Left Align Taskbar";                     description="Moves taskbar icons to the left (Windows 11 default is center)"; group="Taskbar"; hasHkcu=$true },
         [PSCustomObject]@{ id="search_box_icon";       name="Hide Taskbar Search";                    description="Hides the search box/icon from the taskbar (same as the Settings option); hides Cortana button";     group="Taskbar"; hasHkcu=$true },
@@ -3646,6 +3859,40 @@ $btnApply.Add_Click({
         if     ($cbChecked -and -not $isActive) { $toApply.Add($task)  }
         elseif (-not $cbChecked -and $isActive) { $toRevert.Add($task) }
         else                                    { $noChange.Add($task.name) }
+    }
+
+    # Unchecking an installed app on the Install tab uninstalls it, which is
+    # easy to do by accident. Name the apps and ask first:
+    #   Yes    -> uninstall them along with the other changes
+    #   No     -> keep them installed (re-check their boxes), apply the rest
+    #   Cancel -> make no changes at all
+    $toUninstall = @($toRevert | Where-Object { (Get-TaskTab $_) -eq "install" })
+    if ($toUninstall.Count -gt 0) {
+        $appList = ($toUninstall | ForEach-Object { "    - $($_.name)" }) -join "`n"
+        $others  = $toApply.Count + $toRevert.Count - $toUninstall.Count
+        $msg = "The following app(s) are installed but unchecked, so Apply Changes will UNINSTALL them from this computer:`n`n$appList`n`n" +
+               "Yes = uninstall them`n" +
+               "No = keep them installed and re-check them" + $(if ($others -gt 0) { " ($others other change(s) still apply)" } else { "" }) + "`n" +
+               "Cancel = make no changes"
+        $answer = [System.Windows.Forms.MessageBox]::Show($Form, $msg, "Uninstall apps?",
+            [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2)   # default to No (keep the apps)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) {
+            $lblStatus.Text = "Apply cancelled. No changes made."; $lblStatus.ForeColor = $clrSubtext
+            return
+        }
+        if ($answer -eq [System.Windows.Forms.DialogResult]::No) {
+            foreach ($task in $toUninstall) {
+                [void]$toRevert.Remove($task)
+                $CheckBoxes[$task.id].Checked = $true   # box matches the system again
+                $noChange.Add("$($task.name) (kept installed)")
+            }
+            if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
+                $lblStatus.Text = "Apps kept installed. No changes made."; $lblStatus.ForeColor = $clrSubtext
+                return
+            }
+        }
     }
 
     if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
