@@ -3438,12 +3438,12 @@ function Write-RemoveEvidence {
     } else {
         $txtOutput.AppendText("Quick scan only. Click Deep Scan to also find renamed or hidden copies (takes a few minutes).`r`n")
     }
-    $traced = @($Script:RemoveTargets | Where-Object { @($Script:RemoveTraces[$_.Id]).Count -gt 0 })
+    $traced = @($Script:RemoveTargets | Where-Object { @($Script:RemoveTraces[$_.Id] | Where-Object { $_ }).Count -gt 0 })
     if ($traced.Count -gt 0) {
         $txtOutput.SelectionColor = $clrWarn
         $txtOutput.AppendText("`r`nTraces of past installs (logs and leftovers are left in place):`r`n")
         foreach ($t in $traced) {
-            $tr = @($Script:RemoveTraces[$t.Id])
+            $tr = @($Script:RemoveTraces[$t.Id] | Where-Object { $_ })
             $txtOutput.SelectionColor = $clrWarn
             $txtOutput.AppendText("  $($t.Name):`r`n")
             $txtOutput.SelectionColor = $clrText
@@ -3569,7 +3569,7 @@ function Find-RemoveTarget($Target) {
     # Deep scan: program files identified by version info / signer, anywhere
     $deep = Get-DeepScanHits
     $byPath = [ordered]@{}
-    foreach ($h in @($deep[$Target.Id])) {
+    foreach ($h in @($deep[$Target.Id] | Where-Object { $_ })) {   # PS 5.1: @($null) has one item
         if (-not (Test-Path -LiteralPath $h.Path -PathType Leaf)) { continue }
         if ($byPath.Contains($h.Path)) { if ($h.Source -ne "file") { $byPath[$h.Path].Sources += $h.Source }; continue }
         $byPath[$h.Path] = [PSCustomObject]@{ Path = $h.Path; Why = $h.Why; Signer = $h.Signer; Sources = @($h.Source | Where-Object { $_ -ne "file" }) }
@@ -4260,7 +4260,7 @@ function Update-CardUI {
         }
         if ($ScanResult -eq "not-applied") {
             $cc.Checkbox.Checked = $false
-            $tr = @($Script:RemoveTraces[$tid])
+            $tr = @($Script:RemoveTraces[$tid] | Where-Object { $_ })
             if ($tr.Count -gt 0) {
                 # Not installed, but it was here before
                 $cc.StatusBadge.Text      = "Not installed, but $($tr.Count) trace(s) of a past install (see output)"
