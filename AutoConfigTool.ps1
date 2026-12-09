@@ -31,6 +31,7 @@
 # APPLY CHANGES compares checkbox to last scan:
 #   Unchecked -> user checks   -> Apply_{id}   (enable / install)
 #   Checked   -> user unchecks -> Revert_{id}  (disable / uninstall)
+#                                 (Install tab uninstalls ask first: Yes/No/Cancel)
 #   No delta                   -> skip
 #
 # SCAN  : return "applied" | "not-applied" | "error"
@@ -3646,6 +3647,40 @@ $btnApply.Add_Click({
         if     ($cbChecked -and -not $isActive) { $toApply.Add($task)  }
         elseif (-not $cbChecked -and $isActive) { $toRevert.Add($task) }
         else                                    { $noChange.Add($task.name) }
+    }
+
+    # Unchecking an installed app on the Install tab uninstalls it, which is
+    # easy to do by accident. Name the apps and ask first:
+    #   Yes    -> uninstall them along with the other changes
+    #   No     -> keep them installed (re-check their boxes), apply the rest
+    #   Cancel -> make no changes at all
+    $toUninstall = @($toRevert | Where-Object { (Get-TaskTab $_) -eq "install" })
+    if ($toUninstall.Count -gt 0) {
+        $appList = ($toUninstall | ForEach-Object { "    - $($_.name)" }) -join "`n"
+        $others  = $toApply.Count + $toRevert.Count - $toUninstall.Count
+        $msg = "The following app(s) are installed but unchecked, so Apply Changes will UNINSTALL them from this computer:`n`n$appList`n`n" +
+               "Yes = uninstall them`n" +
+               "No = keep them installed and re-check them" + $(if ($others -gt 0) { " ($others other change(s) still apply)" } else { "" }) + "`n" +
+               "Cancel = make no changes"
+        $answer = [System.Windows.Forms.MessageBox]::Show($Form, $msg, "Uninstall apps?",
+            [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2)   # default to No (keep the apps)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) {
+            $lblStatus.Text = "Apply cancelled. No changes made."; $lblStatus.ForeColor = $clrSubtext
+            return
+        }
+        if ($answer -eq [System.Windows.Forms.DialogResult]::No) {
+            foreach ($task in $toUninstall) {
+                [void]$toRevert.Remove($task)
+                $CheckBoxes[$task.id].Checked = $true   # box matches the system again
+                $noChange.Add("$($task.name) (kept installed)")
+            }
+            if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
+                $lblStatus.Text = "Apps kept installed. No changes made."; $lblStatus.ForeColor = $clrSubtext
+                return
+            }
+        }
     }
 
     if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
