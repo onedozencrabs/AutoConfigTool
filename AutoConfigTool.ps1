@@ -33,6 +33,9 @@
 #   Checked   -> user unchecks -> Revert_{id}  (disable / uninstall)
 #                                 (Install tab uninstalls ask first: Yes/No/Cancel)
 #   No delta                   -> skip
+#   REMOVE TAB is different: checked = "remove this app". Scan only shows
+#   whether each app is found; checked + found -> uninstall (asks first).
+#   See the APP REMOVAL section.
 #
 # SCAN  : return "applied" | "not-applied" | "error"
 # APPLY / REVERT : Write-Host for output, return "success" | "error"
@@ -2682,6 +2685,761 @@ function Remove-LegacyPolicyValues {
 }
 
 # =============================================================================
+# APP REMOVAL  (Remove tab)
+# =============================================================================
+# Each entry in $Script:RemoveTargets becomes a card on the Remove tab
+# (task id remove_<Id>), grouped as Remote Access / Browsers / Other.
+# On the Remove tab a checked box means "remove this app" (not "active"):
+#   Scan   -> "applied" when the app is found, "not-applied" when it isn't.
+#             The card shows where it was found; the box is never ticked by
+#             the scan. Check Recommended ticks the found, non-optional apps.
+#   Apply  -> checked + found: uninstall it (asks first, Yes/No/Cancel).
+#
+# FINDING AN APP (Find-RemoveTarget) looks in all of these:
+#   - Programs and Features: HKLM (64- and 32-bit) and every loaded user hive,
+#     including entries hidden with SystemComponent=1 (RMM agents do that)
+#   - services whose name/display name matches SvcRx
+#   - Store packages (Appx) and Windows optional features (Capability)
+#   - known program folders (Folders) that still contain an .exe, in Program
+#     Files, ProgramData, and every user's AppData (%LOCALAPPDATA% and
+#     %APPDATA% are expanded for every profile on the PC)
+#
+# REMOVING IT (Invoke-RemoveTarget) uses the app's own uninstaller:
+#   end its running programs (ProcRx, or anything running from its folders), then
+#   MSI          -> msiexec /x {GUID} /qn /norestart
+#   Inno Setup   -> unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+#   other        -> QuietUninstallString if listed, else UninstallString plus
+#                   the target's SilentArgs, else the plain UninstallString
+#                   (the app's own uninstall window opens)
+#   Store app    -> Remove-AppxPackage -AllUsers
+#   Capability   -> Remove-WindowsCapability
+#   Success = the app is no longer found (see above).
+#
+# WHEN IT FAILS, a dialog offers, per app:
+#   Force remove        -> end its programs; delete its services, Run entries,
+#                          Startup shortcuts, scheduled tasks, Start
+#                          menu/desktop shortcuts, folders and Programs and
+#                          Features entries. Files in use go at next restart.
+#   Remove from startup -> delete its Run entries, Startup shortcuts and
+#                          scheduled tasks; set its services to Manual.
+# The same dialog is on each Remove card's right-click menu.
+# Folders are only deleted when they pass Test-SafeAppFolder, which refuses
+# Windows, Program Files / ProgramData themselves, profile folders and similar.
+#
+# TO ADD AN APP: add an entry below. Rx matches the Programs and Features
+# DisplayName and also the names of Run values and scheduled tasks.
+$Script:RemoveTargets = @(
+    # ── Remote Access ─────────────────────────────────────────────────────────
+    @{ Id="screenconnect"; Group="Remote Access"; Name="ScreenConnect"
+       Rx='(?i)^(ScreenConnect|ConnectWise Control)\b'; SvcRx='(?i)^(ScreenConnect|ConnectWise Control) Client'; ProcRx='(?i)^ScreenConnect\.'
+       Folders=@('%ProgramFiles(x86)%\ScreenConnect Client*', '%ProgramFiles%\ScreenConnect Client*') }
+    @{ Id="remotepc"; Group="Remote Access"; Name="RemotePC (incl. RemotePC by IDrive)"
+       Rx='(?i)^RemotePC\b'; SvcRx='(?i)^(RemotePC|RPCService|RPCWinService)'; ProcRx='(?i)^(RemotePC|RPCSuite|RPCService|RPCPerformanceService)'
+       Folders=@('%ProgramFiles(x86)%\RemotePC', '%ProgramFiles%\RemotePC') }
+    @{ Id="zohoassist"; Group="Remote Access"; Name="Zoho Assist"
+       Rx='(?i)^Zoho (Assist|Meeting|URS|Unattended)'; SvcRx='(?i)^(Zoho ?(Assist|URS|Meeting))'; ProcRx='(?i)^(ZohoURS|ZohoMeeting|ZA_Connect|ZAService|ZohoAssist)'
+       Folders=@('%ProgramFiles(x86)%\ZohoMeeting', '%ProgramFiles%\ZohoMeeting', '%ProgramFiles(x86)%\Zoho Assist', '%LOCALAPPDATA%\ZohoMeeting') }
+    @{ Id="logmeinrescue"; Group="Remote Access"; Name="LogMeIn Rescue"
+       Rx='(?i)^LogMeIn Rescue'; SvcRx='(?i)(LMIRescue|LogMeIn Rescue)'; ProcRx='(?i)^(LMI_?Rescue|LMIGuardian|LogMeInRescue|Support-LogMeInRescue)'
+       Folders=@('%ProgramFiles(x86)%\LogMeIn Rescue*', '%ProgramFiles%\LogMeIn Rescue*', '%ProgramData%\LogMeIn Rescue*', '%LOCALAPPDATA%\LogMeIn Rescue*') }
+    @{ Id="rustdesk"; Group="Remote Access"; Name="RustDesk"
+       Rx='(?i)^RustDesk'; SvcRx='(?i)^RustDesk'; ProcRx='(?i)^rustdesk'
+       Folders=@('%ProgramFiles%\RustDesk', '%ProgramFiles(x86)%\RustDesk', '%APPDATA%\RustDesk') }
+    @{ Id="datto"; Group="Remote Access"; Name="Datto RMM"
+       Rx='(?i)^(Datto RMM|Datto Windows Agent|CentraStage|Autotask Endpoint Management)'; SvcRx='(?i)^(CagService|Datto RMM|CentraStage)'; ProcRx='(?i)^(CagService|AEMAgent)$'
+       Folders=@('%ProgramFiles(x86)%\CentraStage', '%ProgramFiles%\CentraStage', '%ProgramData%\CentraStage') }
+    @{ Id="anydesk"; Group="Remote Access"; Name="AnyDesk"
+       Rx='(?i)^AnyDesk'; SvcRx='(?i)^AnyDesk'; ProcRx='(?i)^AnyDesk'; SilentArgs="--silent"
+       Folders=@('%ProgramFiles(x86)%\AnyDesk', '%ProgramFiles%\AnyDesk', '%ProgramData%\AnyDesk', '%APPDATA%\AnyDesk') }
+    @{ Id="beyondtrust"; Group="Remote Access"; Name="BeyondTrust / Bomgar"
+       Rx='(?i)^(Bomgar|BeyondTrust Remote Support|Remote Support Jump Client|BeyondTrust .*(Jump Client|Customer Client))'; SvcRx='(?i)^(bomgar|BeyondTrust Remote Support|Remote Support Jump Client)'; ProcRx='(?i)^bomgar'
+       Folders=@('%ProgramData%\bomgar-scc-*', '%ProgramFiles(x86)%\Bomgar', '%ProgramFiles%\Bomgar', '%LOCALAPPDATA%\bomgar-scc-*') }
+    @{ Id="ultraviewer"; Group="Remote Access"; Name="UltraViewer"
+       Rx='(?i)^UltraViewer'; SvcRx='(?i)^UltraView'; ProcRx='(?i)^UltraViewer'
+       Folders=@('%ProgramFiles(x86)%\UltraViewer', '%ProgramFiles%\UltraViewer') }
+    @{ Id="teamviewer"; Group="Remote Access"; Name="TeamViewer"; Optional=$true
+       Rx='(?i)^TeamViewer'; SvcRx='(?i)^TeamViewer'; ProcRx='(?i)^(TeamViewer|tv_w32|tv_x64)'; SilentArgs="/S"
+       Folders=@('%ProgramFiles%\TeamViewer', '%ProgramFiles(x86)%\TeamViewer') }
+    @{ Id="splashtop"; Group="Remote Access"; Name="Splashtop"; Optional=$true
+       Rx='(?i)^Splashtop'; SvcRx='(?i)^(Splashtop|SSUService|SRService)'; ProcRx='(?i)^(SRService|SRManager|SRAgent|SRFeature|SRUtility|strwinclt|Splashtop)'
+       Folders=@('%ProgramFiles(x86)%\Splashtop', '%ProgramFiles%\Splashtop') }
+    @{ Id="quickassist"; Group="Remote Access"; Name="Quick Assist"; Optional=$true
+       Rx='(?i)^Quick Assist$'; ProcRx='(?i)^QuickAssist$'
+       Appx=@('MicrosoftCorporationII.QuickAssist'); Capability='App.Support.QuickAssist~~~~0.0.1.0' }
+    # ── Browsers ──────────────────────────────────────────────────────────────
+    @{ Id="onelaunch"; Group="Browsers"; Name="OneLaunch"
+       Rx='(?i)^OneLaunch'; ProcRx='(?i)^onelaunch'; SilentArgs="--force-uninstall"
+       Folders=@('%LOCALAPPDATA%\OneLaunch', '%ProgramFiles%\OneLaunch', '%ProgramFiles(x86)%\OneLaunch') }
+    @{ Id="onestart"; Group="Browsers"; Name="OneStart"
+       Rx='(?i)^OneStart'; ProcRx='(?i)^OneStart'; SilentArgs="--force-uninstall"
+       Folders=@('%LOCALAPPDATA%\OneStart.ai', '%LOCALAPPDATA%\OneStart', '%APPDATA%\OneStart') }
+    @{ Id="wavebrowser"; Group="Browsers"; Name="Wave Browser"
+       Rx='(?i)^(Wave ?Browser|Wavesor)'; ProcRx='(?i)^(wavebrowser|SWUpdater|Wavesor)'; SilentArgs="--force-uninstall"
+       Folders=@('%LOCALAPPDATA%\WaveBrowser', '%LOCALAPPDATA%\Wavesor Software', '%ProgramFiles(x86)%\Wavesor Software', '%ProgramFiles%\WaveBrowser') }
+    @{ Id="swiftsearch"; Group="Browsers"; Name="Swift Search"
+       Rx='(?i)^Swift ?Search'; ProcRx='(?i)^SwiftSearch'
+       Folders=@('%LOCALAPPDATA%\SwiftSearch', '%LOCALAPPDATA%\Swift Search', '%ProgramFiles(x86)%\SwiftSearch', '%ProgramFiles%\SwiftSearch') }
+    @{ Id="shiftbrowser"; Group="Browsers"; Name="Shift Browser"
+       Rx='(?i)^Shift( Browser)?(\s|$)'; ProcRx='(?i)^shift$'; SilentArgs="--force-uninstall"
+       Folders=@('%LOCALAPPDATA%\Shift') }
+    @{ Id="nortonbrowser"; Group="Browsers"; Name="Norton Browser"
+       Rx='(?i)^Norton (Secure |Private )?Browser'; SvcRx='(?i)^Norton ?(Secure ?|Private ?)?Browser'; ProcRx='(?i)^Norton(Secure|Private)?Browser'; SilentArgs="--force-uninstall"
+       Folders=@('%ProgramFiles%\Norton\Browser', '%ProgramFiles(x86)%\Norton\Browser', '%ProgramFiles%\Gen Digital\Browser', '%LOCALAPPDATA%\Norton\Browser') }
+    # ── Other ─────────────────────────────────────────────────────────────────
+    @{ Id="mcafeewebadvisor"; Group="Other"; Name="McAfee WebAdvisor"
+       Rx='(?i)^McAfee Web ?(Advisor|Boost|Control)'; SvcRx='(?i)^McAfee ?WebAdvisor'
+       Folders=@('%ProgramFiles%\McAfee\WebAdvisor', '%ProgramFiles(x86)%\McAfee\WebAdvisor') }
+    @{ Id="mcafeesecuresearch"; Group="Other"; Name="McAfee Secure Search"
+       Rx='(?i)^McAfee (Secure|Safe) ?Search|^McAfee Search'
+       Folders=@('%ProgramFiles%\McAfee\SecureSearch', '%ProgramFiles(x86)%\McAfee\SecureSearch', '%ProgramFiles%\McAfee\McAfee Secure Search', '%ProgramFiles(x86)%\McAfee\McAfee Secure Search') }
+)
+
+function Get-RemoveTarget([string]$Id) { return $Script:RemoveTargets | Where-Object { $_.Id -eq $Id } | Select-Object -First 1 }
+
+# Card entries for Get-TaskList
+function Get-RemoveTaskEntries {
+    foreach ($t in $Script:RemoveTargets) {
+        $opt = [bool]$t.Optional
+        [PSCustomObject]@{
+            id          = "remove_$($t.Id)"
+            name        = if ($opt) { "Remove $($t.Name) (Optional)" } else { "Remove $($t.Name)" }
+            description = "Uninstalls $($t.Name) with its own uninstaller; if that fails you can force remove it or take it out of startup" + $(if ($opt) { " (off by default)" } else { "" })
+            group       = $t.Group
+            tab         = "remove"
+            optional    = $opt
+        }
+    }
+}
+
+# Scan_/Apply_/Revert_ functions for every target, so the normal task
+# dispatch (Invoke-Scan / Invoke-Change) works for them.
+foreach ($t in $Script:RemoveTargets) {
+    $id = $t.Id
+    Set-Item -Path "function:Scan_remove_$id"   -Value ([scriptblock]::Create("Scan-RemoveTarget '$id'"))
+    Set-Item -Path "function:Apply_remove_$id"  -Value ([scriptblock]::Create("Invoke-RemoveTarget '$id'"))
+    Set-Item -Path "function:Revert_remove_$id" -Value ([scriptblock]::Create("return 'success'"))
+}
+
+$Script:RemoveFound = @{}   # target id -> short "where it was found" text for its card
+
+# Writes one line to the output pane (and the log) right away, so long
+# uninstalls show progress as they go.
+function Write-RemoveLine {
+    param([string]$Text, $Color = $null)
+    if ($txtOutput) {
+        $txtOutput.SelectionColor = if ($Color) { $Color } elseif ($Text -match '^ERROR') { $clrDanger } else { $clrText }
+        $txtOutput.AppendText("$Text`r`n")
+        $txtOutput.ScrollToCaret()
+    }
+    Write-Log "Remove: $Text"
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+# Waits without freezing the window.
+function Wait-WithEvents([int]$Milliseconds) {
+    $until = (Get-Date).AddMilliseconds($Milliseconds)
+    while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 100; [System.Windows.Forms.Application]::DoEvents() }
+}
+
+function Get-SidUserName([string]$Sid) {
+    try { return ((New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value -split '\\')[-1] }
+    catch { return $Sid }
+}
+
+# Pulls the program path out of an UninstallString / DisplayIcon value
+# ('"C:\x\unins000.exe" /x', 'C:\Program Files\x\app.exe,0', ...).
+function Get-CommandExePath([string]$Command) {
+    $c = "$Command".Trim()
+    if (-not $c) { return $null }
+    if ($c -match '^"([^"]+)"') { $c = $Matches[1] }
+    elseif ($c -match '^(.+?\.exe)\b') { $c = $Matches[1] }
+    $c = ($c -replace ',\s*-?\d+$', '').Trim()
+    return [Environment]::ExpandEnvironmentVariables($c)
+}
+
+# A Programs and Features entry counts as installed while its key exists
+function Test-AppStillInstalled($App) { return (Test-Path -LiteralPath $App.KeyPath) }
+
+# ── Safety check before deleting a folder ─────────────────────────────────────
+# Only a program's own folder may be deleted: never a drive root, anything in
+# Windows, Program Files / ProgramData themselves, Microsoft's shared folders,
+# Store app storage, or a user profile and its standard folders.
+function Test-SafeAppFolder([string]$Path) {
+    if (-not $Path) { return $false }
+    try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return $false }
+    if ($full.Length -le 3 -or $full -notmatch '^[A-Za-z]:\\') { return $false }
+    $ic = [StringComparison]::OrdinalIgnoreCase
+
+    $pf   = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $pf86 = ${env:ProgramFiles(x86)}
+    $under = @($env:SystemRoot, "$pf\WindowsApps", "$pf\Windows", "$pf\Common Files\microsoft shared",
+               "$env:ProgramData\Microsoft\Windows", "$env:ProgramData\Package Cache")
+    if ($pf86) { $under += "$pf86\Windows" }
+    $exact = @($pf, $pf86, $env:ProgramData, "$env:ProgramData\Microsoft", "$pf\Common Files", "$pf\Microsoft",
+               "$env:SystemDrive\Users", $env:PUBLIC, "$env:SystemDrive\Users\Default")
+    if ($pf86) { $exact += @("$pf86\Common Files", "$pf86\Microsoft") }
+
+    $profiles = @()
+    try {
+        foreach ($k in Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" -ErrorAction Stop) {
+            $pp = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).ProfileImagePath
+            if ($pp) { $profiles += [Environment]::ExpandEnvironmentVariables($pp) }
+        }
+    } catch {}
+    $profiles += Get-InteractiveProfilePath
+    foreach ($pr in ($profiles | Select-Object -Unique)) {
+        $exact += $pr
+        foreach ($sub in "AppData","AppData\Local","AppData\Roaming","AppData\LocalLow","AppData\Local\Programs",
+                         "AppData\Local\Microsoft","AppData\Roaming\Microsoft","AppData\Local\Temp","Desktop",
+                         "Documents","Downloads","Music","Pictures","Videos","OneDrive","Favorites","Saved Games",
+                         "AppData\Roaming\Microsoft\Windows") {
+            $exact += "$pr\$sub"
+        }
+        $under += @("$pr\AppData\Local\Microsoft\WindowsApps", "$pr\AppData\Local\Packages",
+                    "$pr\AppData\Local\Microsoft\Windows", "$pr\AppData\Roaming\Microsoft\Windows")
+    }
+    foreach ($e in $exact) { if ($e -and $full.Equals($e.TrimEnd('\'), $ic)) { return $false } }
+    foreach ($u in $under) {
+        if (-not $u) { continue }
+        $u = $u.TrimEnd('\')
+        if ($full.Equals($u, $ic) -or $full.StartsWith("$u\", $ic)) { return $false }
+    }
+    # "Program Files\Windows Defender", "Program Files\WindowsPowerShell", ...
+    foreach ($base in @($pf, $pf86)) {
+        if ($base -and $full.StartsWith("$($base.TrimEnd('\'))\Windows", $ic)) { return $false }
+    }
+    return $true
+}
+
+# The app's own folder(s): InstallLocation, else the folder of its icon or
+# uninstaller (one level up when that folder is just "Uninstall").
+function Get-AppFolders($App) {
+    $cands = @()
+    if ($App.InstallLocation) { $cands += $App.InstallLocation }
+    elseif ($App.Kind -ne "Store") {
+        foreach ($src in @($App.DisplayIcon, $App.UninstallString)) {
+            $exe = Get-CommandExePath $src
+            if (-not $exe -or -not [System.IO.Path]::IsPathRooted($exe)) { continue }
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+            $dir = Split-Path -Parent $exe
+            if ((Split-Path -Leaf $dir) -match '(?i)^_?(uninst|uninstall|uninstaller)$') { $dir = Split-Path -Parent $dir }
+            $cands += $dir
+        }
+    }
+    $out = @()
+    foreach ($c in $cands) {
+        try { $f = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($c)).TrimEnd('\') } catch { continue }
+        if ((Test-Path -LiteralPath $f -PathType Container) -and (Test-SafeAppFolder $f) -and $out -notcontains $f) { $out += $f }
+    }
+    return ,$out
+}
+
+# True when a command line or path points inside one of the folders.
+function Test-PathInFolders([string]$Text, [string[]]$Folders) {
+    if (-not $Text -or -not $Folders) { return $false }
+    $t = [Environment]::ExpandEnvironmentVariables($Text).ToLowerInvariant()
+    foreach ($f in $Folders) {
+        if ($t.Contains($f.TrimEnd('\').ToLowerInvariant() + '\')) { return $true }
+    }
+    return $false
+}
+
+# ── Uninstall with the app's own uninstaller ──────────────────────────────────
+function Get-AppUninstallCommand($App, [bool]$Silent) {
+    $msiexec = "$env:SystemRoot\System32\msiexec.exe"
+    if ($App.ProductCode) {
+        if ($Silent) { return @{ File = $msiexec; Args = "/x $($App.ProductCode) /qn /norestart"; Silent = $true } }
+        return @{ File = $msiexec; Args = "/x $($App.ProductCode)"; Silent = $false }
+    }
+    $cmd = $App.UninstallString; $isSilent = $false; $extra = ""
+    if ($Silent) {
+        if ($App.IsInno -and $App.UninstallString) { $extra = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"; $isSilent = $true }
+        elseif ($App.QuietUninstallString) { $cmd = $App.QuietUninstallString; $isSilent = $true }
+        elseif ($App.SilentArgs) { $extra = $App.SilentArgs; $isSilent = $true }
+    }
+    if (-not $cmd) { $cmd = $App.QuietUninstallString; $isSilent = $true }
+    $cmd = "$cmd".Trim()
+    if ($cmd -match '^"([^"]+)"\s*(.*)$')        { $file = $Matches[1]; $argStr = $Matches[2] }
+    elseif ($cmd -match '^(.+?\.exe)\s*(.*)$')    { $file = $Matches[1]; $argStr = $Matches[2] }
+    elseif ($cmd -match '^(\S+)\s*(.*)$')         { $file = $Matches[1]; $argStr = $Matches[2] }
+    else { return $null }
+    $file = [Environment]::ExpandEnvironmentVariables($file)
+    return @{ File = $file; Args = "$argStr $extra".Trim(); Silent = $isSilent }
+}
+
+# Runs the uninstaller and waits for it. Many uninstallers (NSIS, Inno)
+# hand off to a copy of themselves in %TEMP% and exit at once, so after the
+# first process ends this keeps waiting while the app is still listed and a
+# helper started since then is still running.
+function Invoke-AppUninstaller($App, [bool]$Silent) {
+    $c = Get-AppUninstallCommand $App $Silent
+    if (-not $c) { Write-RemoveLine "ERROR: $($App.Name) has no usable uninstall command."; return "error" }
+    if ([System.IO.Path]::IsPathRooted($c.File) -and -not (Test-Path -LiteralPath $c.File -PathType Leaf)) {
+        Write-RemoveLine "ERROR: Its uninstaller is missing: $($c.File)"
+        return "error"
+    }
+    $how = if ($c.Silent) { "silently" } else { "(its uninstall window will open; follow it to finish)" }
+    Write-RemoveLine "Running its uninstaller $how`: `"$($c.File)`" $($c.Args)" $clrSubtext
+
+    $before  = @{}; foreach ($pr in Get-Process -ErrorAction SilentlyContinue) { $before[$pr.Id] = $true }
+    $limit   = if ($c.Silent) { 15 } else { 30 }   # minutes
+    $deadline = (Get-Date).AddMinutes($limit)
+    try {
+        $p = if ($c.Args) { Start-Process -FilePath $c.File -ArgumentList $c.Args -PassThru -ErrorAction Stop }
+             else         { Start-Process -FilePath $c.File -PassThru -ErrorAction Stop }
+    } catch {
+        Write-RemoveLine "ERROR: Could not start the uninstaller: $($_.Exception.Message)"
+        return "error"
+    }
+    while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Wait-WithEvents 300 }
+    if (-not $p.HasExited) { Write-RemoveLine "ERROR: The uninstaller is still running after $limit minutes; stopped waiting."; return "error" }
+    $code = $null; try { $code = $p.ExitCode } catch {}
+
+    # Follow-up helpers (uninstaller copies in %TEMP%, msiexec children, ...)
+    $grace = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline -and (Test-AppStillInstalled $App)) {
+        $helpers = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            -not $before[$_.Id] -and $_.Id -ne $PID -and (
+                $_.Name -match '(?i)^(au_|un_a|un_|unins|uninst|uninstall|_iu14d2n)' -or
+                ("$($_.Path)" -match '(?i)\\temp\\'))
+        })
+        if ($helpers.Count -eq 0 -and (Get-Date) -gt $grace) { break }
+        Wait-WithEvents 1000
+    }
+
+    $codeText = if ($null -ne $code) { " (exit code $code)" } else { "" }
+    if (-not (Test-AppStillInstalled $App)) {
+        $note = if ($code -eq 3010 -or $code -eq 1641) { " A restart is needed to finish." } else { "" }
+        Write-RemoveLine "$($App.Name) uninstalled.$note" $clrSuccess
+        return "success"
+    }
+    $why = switch ($code) {
+        1602    { " The uninstall was cancelled." }
+        1603    { " The uninstaller hit a fatal error." }
+        1618    { " Another installation is in progress; try again once it finishes." }
+        default { "" }
+    }
+    Write-RemoveLine "ERROR: $($App.Name) is still installed after its uninstaller ran$codeText.$why"
+    return "error"
+}
+
+# ── Startup entries ───────────────────────────────────────────────────────────
+# Removes what starts the app automatically: Run / RunOnce values (machine,
+# 32-bit and every loaded user), Startup folder shortcuts, non-Microsoft
+# scheduled tasks and services whose program is inside the app's folder.
+# Services are deleted with -DeleteServices (force remove); otherwise they
+# are stopped and set to Manual so they no longer start with Windows.
+function Get-ShortcutTarget([string]$Lnk) {
+    try {
+        if (-not $Script:WshShell) { $Script:WshShell = New-Object -ComObject WScript.Shell }
+        return $Script:WshShell.CreateShortcut($Lnk).TargetPath
+    } catch { return $null }
+}
+
+# ── Force remove ──────────────────────────────────────────────────────────────
+function Initialize-NativeFileHelper {
+    if ('ACT.NativeFile' -as [type]) { return }
+    Add-Type -Namespace ACT -Name NativeFile -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
+'@
+}
+
+# Deletes a folder; takes ownership if access is denied; anything still in
+# use is scheduled for deletion at the next restart. Returns $true when the
+# folder is gone or scheduled.
+function Remove-FolderHard([string]$Folder) {
+    if (-not (Test-SafeAppFolder $Folder)) { Write-RemoveLine "ERROR: Refusing to delete protected folder $Folder"; return $false }
+    try { Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction Stop } catch {}
+    if (-not (Test-Path -LiteralPath $Folder)) { Write-RemoveLine "Deleted $Folder"; return $true }
+
+    $null = & takeown.exe /f "$Folder" /r /d y 2>&1
+    $null = & icacls.exe "$Folder" /grant "*S-1-5-32-544:F" /t /c /q 2>&1
+    try { Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction Stop } catch {}
+    if (-not (Test-Path -LiteralPath $Folder)) { Write-RemoveLine "Deleted $Folder"; return $true }
+
+    try {
+        Initialize-NativeFileHelper
+        $files = @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -File -ErrorAction SilentlyContinue)
+        foreach ($f in $files) { [void][ACT.NativeFile]::MoveFileEx($f.FullName, $null, 4) }   # MOVEFILE_DELAY_UNTIL_REBOOT
+        $dirs = @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -Directory -ErrorAction SilentlyContinue |
+                  Sort-Object { $_.FullName.Length } -Descending)
+        foreach ($d in $dirs) { [void][ACT.NativeFile]::MoveFileEx($d.FullName, $null, 4) }
+        [void][ACT.NativeFile]::MoveFileEx($Folder, $null, 4)
+        Write-RemoveLine "$($files.Count) file(s) in $Folder are in use and will be deleted at the next restart." $clrWarn
+        return $true
+    } catch {
+        Write-RemoveLine "ERROR: Could not delete $Folder`: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+
+# ── Finding a target ──────────────────────────────────────────────────────────
+$Script:ArpCache  = $null; $Script:ArpCacheTime = [datetime]::MinValue
+$Script:SvcCache  = $null; $Script:SvcCacheTime = [datetime]::MinValue
+function Clear-RemoveCaches { $Script:ArpCache = $null; $Script:SvcCache = $null }
+
+# Every Programs and Features entry (all hives, hidden ones included), cached
+# for 30 seconds so one scan of the Remove tab reads the registry once.
+function Get-ArpEntries {
+    if ($Script:ArpCache -and ((Get-Date) - $Script:ArpCacheTime).TotalSeconds -lt 30) { return $Script:ArpCache }
+    $list = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $roots = @(
+        @{ Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";             Scope = "all users" },
+        @{ Path = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"; Scope = "all users, 32-bit" }
+    )
+    foreach ($h in (Get-LoadedUserHiveRoots)) {
+        $who = if ($h -match 'HKEY_USERS\\(.+)$') { Get-SidUserName $Matches[1] } else { $Script:InteractiveUser }
+        $roots += @{ Path = "$h\Software\Microsoft\Windows\CurrentVersion\Uninstall"; Scope = "user $who" }
+    }
+    foreach ($root in $roots) {
+        foreach ($k in @(Get-ChildItem -LiteralPath $root.Path -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $p) { continue }
+            $dn = "$($p.DisplayName)".Trim()
+            if (-not $dn) { continue }
+            if ($p.ParentKeyName -or $p.ParentDisplayName) { continue }          # updates / add-ons of another entry
+            if ("$($p.ReleaseType)" -match '(?i)update|hotfix') { continue }
+            $us  = "$($p.UninstallString)".Trim()
+            $qus = "$($p.QuietUninstallString)".Trim()
+            $code = $null
+            if ($k.PSChildName -match '^\{[0-9A-Fa-f\-]{36}\}$' -and ("$($p.WindowsInstaller)" -eq "1" -or $us -match '(?i)msiexec')) { $code = $k.PSChildName }
+            elseif ($us -match '(?i)msiexec' -and $us -match '(\{[0-9A-Fa-f\-]{36}\})') { $code = $Matches[1] }
+            $loc = "$($p.InstallLocation)".Trim().Trim('"')
+            if ($loc) { $loc = [Environment]::ExpandEnvironmentVariables($loc) }
+            $list.Add([PSCustomObject]@{
+                Kind                 = "Win32"
+                Name                 = $dn
+                Version              = "$($p.DisplayVersion)"
+                Scope                = $root.Scope
+                KeyPath              = $k.PSPath
+                UninstallString      = $us
+                QuietUninstallString = $qus
+                ProductCode          = $code
+                IsInno               = ($k.PSChildName -like "*_is1" -or [bool]$p.'Inno Setup: AppId')
+                InstallLocation      = $loc
+                DisplayIcon          = "$($p.DisplayIcon)"
+                SilentArgs           = $null
+            })
+        }
+    }
+    $Script:ArpCache = $list; $Script:ArpCacheTime = Get-Date
+    return $list
+}
+
+function Get-ServiceList {
+    if ($Script:SvcCache -and ((Get-Date) - $Script:SvcCacheTime).TotalSeconds -lt 30) { return $Script:SvcCache }
+    $Script:SvcCache = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
+    $Script:SvcCacheTime = Get-Date
+    return $Script:SvcCache
+}
+
+# Profile folders of every user account on the PC
+function Get-UserProfilePaths {
+    $out = @()
+    try {
+        foreach ($k in Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" -ErrorAction Stop) {
+            if ($k.PSChildName -notmatch '^S-1-5-21-') { continue }
+            $pp = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).ProfileImagePath
+            if ($pp) { $pp = [Environment]::ExpandEnvironmentVariables($pp); if (Test-Path -LiteralPath $pp) { $out += $pp } }
+        }
+    } catch {}
+    $ip = Get-InteractiveProfilePath
+    if ($ip -and $out -notcontains $ip) { $out += $ip }
+    return @($out | Select-Object -Unique)
+}
+
+# The target's known folders that exist (wildcards allowed; %LOCALAPPDATA%
+# and %APPDATA% are tried for every profile).
+function Resolve-TargetFolders($Target) {
+    $pf   = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $pf86 = ${env:ProgramFiles(x86)}; if (-not $pf86) { $pf86 = $pf }
+    $patterns = @()
+    foreach ($raw in @($Target.Folders)) {
+        if (-not $raw) { continue }
+        $p = $raw.Replace('%ProgramFiles(x86)%', $pf86).Replace('%ProgramFiles%', $pf).Replace('%ProgramData%', $env:ProgramData)
+        if ($p -match '%LOCALAPPDATA%|%APPDATA%') {
+            foreach ($prof in Get-UserProfilePaths) {
+                $patterns += $p.Replace('%LOCALAPPDATA%', "$prof\AppData\Local").Replace('%APPDATA%', "$prof\AppData\Roaming")
+            }
+        } else { $patterns += $p }
+    }
+    $out = @()
+    foreach ($pat in ($patterns | Select-Object -Unique)) {
+        foreach ($d in @(Get-Item -Path $pat -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+            if ((Test-SafeAppFolder $d.FullName) -and $out -notcontains $d.FullName) { $out += $d.FullName }
+        }
+    }
+    return ,$out
+}
+
+function Find-RemoveTarget($Target) {
+    $r = [PSCustomObject]@{ Entries = @(); Services = @(); Appx = @(); Capability = $false
+                            Folders = @(); ProgramFolders = @(); Found = $false; Summary = "" }
+    if ($Target.Rx) { $r.Entries = @(Get-ArpEntries | Where-Object { $_.Name -match $Target.Rx }) }
+    if ($Target.SvcRx) { $r.Services = @(Get-ServiceList | Where-Object { $_.Name -match $Target.SvcRx -or $_.DisplayName -match $Target.SvcRx }) }
+    foreach ($n in @($Target.Appx)) {
+        if ($n) { $r.Appx += @(Get-AppxPackage -AllUsers -Name $n -ErrorAction SilentlyContinue) }
+    }
+    if ($Target.Capability) {
+        try { $r.Capability = ((Get-WindowsCapability -Online -Name $Target.Capability -ErrorAction Stop).State -eq "Installed") } catch {}
+    }
+    $r.Folders = Resolve-TargetFolders $Target
+    # A folder only counts as "installed" while it still holds a program;
+    # settings folders left behind (e.g. %APPDATA%\AnyDesk) don't.
+    $r.ProgramFolders = @($r.Folders | Where-Object {
+        @(Get-ChildItem -LiteralPath $_ -Filter *.exe -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
+    })
+
+    $parts = @()
+    if ($r.Entries.Count)  { $e = $r.Entries[0]; $parts += "$($e.Name) $($e.Version)".Trim() + $(if ($r.Entries.Count -gt 1) { " (+$($r.Entries.Count - 1) more)" } else { "" }) }
+    if ($r.Services.Count) { $parts += "service " + (($r.Services | Select-Object -First 2 | ForEach-Object { $_.Name }) -join ", ") }
+    if ($r.Appx.Count)     { $parts += "Store app" }
+    if ($r.Capability)     { $parts += "Windows feature" }
+    if ($r.ProgramFolders.Count -and -not $r.Entries.Count) { $parts += "folder $($r.ProgramFolders[0])" }
+    $r.Found   = $parts.Count -gt 0
+    $r.Summary = $parts -join "; "
+    return $r
+}
+
+# All folders that belong to the target: its known folders plus the folders
+# of its Programs and Features entries.
+function Get-TargetFolders($Target, $Found) {
+    $out = @($Found.Folders)
+    foreach ($e in $Found.Entries) { foreach ($f in (Get-AppFolders $e)) { if ($out -notcontains $f) { $out += $f } } }
+    return ,$out
+}
+
+function Scan-RemoveTarget([string]$Id) {
+    $t = Get-RemoveTarget $Id
+    if (-not $t) { return "error" }
+    $f = Find-RemoveTarget $t
+    $Script:RemoveFound[$Id] = $f.Summary
+    if ($f.Found) { return "applied" } else { return "not-applied" }
+}
+
+function Stop-TargetProcesses($Target, [string[]]$Folders) {
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        if ($p.Id -eq $PID) { continue }
+        $hit = ($Target.ProcRx -and $p.Name -match $Target.ProcRx)
+        if (-not $hit -and $Folders) { $path = $null; try { $path = $p.Path } catch {}; $hit = ($path -and (Test-PathInFolders $path $Folders)) }
+        if (-not $hit) { continue }
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; Write-RemoveLine "Closed $($p.Name).exe" $clrSubtext } catch {}
+    }
+}
+
+# ── Uninstall (Apply) ─────────────────────────────────────────────────────────
+function Invoke-RemoveTarget([string]$Id) {
+    $t = Get-RemoveTarget $Id
+    Clear-RemoveCaches
+    $f = Find-RemoveTarget $t
+    if (-not $f.Found) { Write-RemoveLine "$($t.Name) was not found; nothing to remove." $clrSubtext; return "success" }
+    Write-RemoveLine "Found: $($f.Summary)" $clrSubtext
+    $folders = Get-TargetFolders $t $f
+    Stop-TargetProcesses $t $folders
+
+    foreach ($e in $f.Entries) {
+        if (-not (Test-Path -LiteralPath $e.KeyPath)) { continue }   # already removed along with another entry
+        if (-not $e.UninstallString -and -not $e.QuietUninstallString) {
+            Write-RemoveLine "ERROR: '$($e.Name)' lists no uninstaller."
+            continue
+        }
+        $e.SilentArgs = $t.SilentArgs
+        Write-RemoveLine "Uninstalling $($e.Name) $($e.Version) ($($e.Scope))..."
+        $null = Invoke-AppUninstaller $e $true
+    }
+    foreach ($pkg in $f.Appx) {
+        Write-RemoveLine "Removing Store app $($pkg.Name) for all users..."
+        try { Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop }
+        catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
+    }
+    if ($f.Capability) {
+        Write-RemoveLine "Removing Windows feature $($t.Capability)..."
+        try { $null = Remove-WindowsCapability -Online -Name $t.Capability -ErrorAction Stop }
+        catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
+    }
+
+    Wait-WithEvents 1000
+    Clear-RemoveCaches
+    $after = Find-RemoveTarget $t
+    if (-not $after.Found) { Write-RemoveLine "$($t.Name) removed." $clrSuccess; return "success" }
+    Write-RemoveLine "ERROR: $($t.Name) is still on this PC ($($after.Summary))."
+    return "error"
+}
+
+# ── Startup entries ───────────────────────────────────────────────────────────
+# Run / RunOnce values (machine, 32-bit, every loaded user), Startup folder
+# shortcuts (all profiles) and non-Microsoft scheduled tasks are removed when
+# their name matches the target's Rx or they run something in its folders.
+# Services matching SvcRx or running from its folders are deleted with
+# -DeleteServices (force remove), otherwise stopped and set to Manual.
+function Remove-TargetStartup($Target, [string[]]$Folders, [switch]$DeleteServices) {
+    $rx = $Target.Rx
+    $n = 0
+
+    $runKeys = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                 "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce")
+    foreach ($h in (Get-LoadedUserHiveRoots)) {
+        $runKeys += @("$h\Software\Microsoft\Windows\CurrentVersion\Run", "$h\Software\Microsoft\Windows\CurrentVersion\RunOnce")
+    }
+    foreach ($rk in $runKeys) {
+        $key = Get-Item -LiteralPath $rk -ErrorAction SilentlyContinue
+        if (-not $key) { continue }
+        foreach ($vn in @($key.GetValueNames())) {
+            if (-not $vn) { continue }
+            $data = "$($key.GetValue($vn))"
+            if (-not (($rx -and $vn -match $rx) -or (Test-PathInFolders $data $Folders))) { continue }
+            try {
+                Remove-ItemProperty -LiteralPath $rk -Name $vn -Force -ErrorAction Stop
+                # Settings > Apps > Startup keeps an on/off flag per value; drop it too
+                $approved = ($rk -replace '\\WOW6432Node\\', '\') -replace '\\CurrentVersion\\Run(Once)?$', '\CurrentVersion\Explorer\StartupApproved\Run'
+                Remove-ItemProperty -LiteralPath $approved -Name $vn -Force -ErrorAction SilentlyContinue
+                Write-RemoveLine "Removed startup entry '$vn' ($($rk -replace '^.*::',''))"
+                $n++
+            } catch { Write-RemoveLine "ERROR: Could not remove startup entry '$vn': $($_.Exception.Message)" }
+        }
+    }
+
+    $startupDirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    foreach ($prof in Get-UserProfilePaths) { $startupDirs += "$prof\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" }
+    foreach ($sd in $startupDirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -Force -ErrorAction SilentlyContinue)) {
+            if ($f.Name -eq "desktop.ini") { continue }
+            $target = if ($f.Extension -eq ".lnk") { Get-ShortcutTarget $f.FullName } else { $f.FullName }
+            if (-not (($rx -and $f.BaseName -match $rx) -or (Test-PathInFolders $target $Folders))) { continue }
+            try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; Write-RemoveLine "Removed Startup folder item $($f.FullName)"; $n++ }
+            catch { Write-RemoveLine "ERROR: Could not remove $($f.FullName): $($_.Exception.Message)" }
+        }
+    }
+
+    try {
+        foreach ($t in @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike "\Microsoft\*" })) {
+            $hit = ($rx -and $t.TaskName -match $rx)
+            foreach ($a in @($t.Actions)) {
+                if ((Test-PathInFolders "$($a.Execute)" $Folders) -or (Test-PathInFolders "$($a.Arguments)" $Folders)) { $hit = $true }
+            }
+            if (-not $hit) { continue }
+            try {
+                Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop
+                Write-RemoveLine "Removed scheduled task $($t.TaskPath)$($t.TaskName)"; $n++
+            } catch { Write-RemoveLine "ERROR: Could not remove scheduled task $($t.TaskName): $($_.Exception.Message)" }
+        }
+    } catch {}
+
+    $svcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
+        ($Target.SvcRx -and ($_.Name -match $Target.SvcRx -or $_.DisplayName -match $Target.SvcRx)) -or
+        (Test-PathInFolders "$($_.PathName)" $Folders)
+    })
+    foreach ($svc in $svcs) {
+        if ($DeleteServices) {
+            try { Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue } catch {}
+            $out = & sc.exe delete "$($svc.Name)" 2>&1
+            if ($LASTEXITCODE -eq 0) { Write-RemoveLine "Deleted service $($svc.DisplayName) ($($svc.Name))"; $n++ }
+            else { Write-RemoveLine "ERROR: Could not delete service $($svc.Name): $out" }
+        } elseif ($svc.StartMode -eq "Auto") {
+            try {
+                Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $svc.Name -StartupType Manual -ErrorAction Stop
+                Write-RemoveLine "Service $($svc.DisplayName) stopped and set to Manual (no longer starts with Windows)"; $n++
+            } catch { Write-RemoveLine "ERROR: Could not change service $($svc.Name): $($_.Exception.Message)" }
+        }
+    }
+    if ($n -eq 0) { Write-RemoveLine "No startup entries found for $($Target.Name)." $clrSubtext }
+    return $n
+}
+
+function Remove-TargetFromStartup([string]$Id) {
+    $t = Get-RemoveTarget $Id
+    $txtOutput.SelectionColor = $clrAccent
+    $txtOutput.AppendText("`r`n-- Removing from startup: $($t.Name) --`r`n")
+    $lblStatus.Text = "Removing from startup: $($t.Name)..."; $lblStatus.ForeColor = $clrWarn
+    [System.Windows.Forms.Application]::DoEvents()
+    Clear-RemoveCaches
+    $f = Find-RemoveTarget $t
+    $null = Remove-TargetStartup $t (Get-TargetFolders $t $f)
+    return "success"
+}
+
+# ── Force remove ──────────────────────────────────────────────────────────────
+function Remove-TargetForcibly([string]$Id) {
+    $t = Get-RemoveTarget $Id
+    $txtOutput.SelectionColor = $clrWarn
+    $txtOutput.AppendText("`r`n-- Force removing: $($t.Name) --`r`n")
+    $lblStatus.Text = "Force removing: $($t.Name)..."; $lblStatus.ForeColor = $clrWarn
+    [System.Windows.Forms.Application]::DoEvents()
+    Clear-RemoveCaches
+    $f = Find-RemoveTarget $t
+    $folders = Get-TargetFolders $t $f
+    if ($folders.Count -eq 0 -and $f.Entries.Count -gt 0) {
+        Write-RemoveLine "No program folder found (or it is in a protected location); its entries and startup items are still removed." $clrWarn
+    }
+
+    Stop-TargetProcesses $t $folders
+    $null = Remove-TargetStartup $t $folders -DeleteServices
+
+    # Start menu and desktop shortcuts, for every profile
+    $menuRoots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs")
+    $deskRoots = @("$env:PUBLIC\Desktop")
+    foreach ($prof in Get-UserProfilePaths) {
+        $menuRoots += "$prof\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+        $deskRoots += @("$prof\Desktop", "$prof\OneDrive\Desktop")
+    }
+    foreach ($r in ($menuRoots + $deskRoots)) {
+        $recurse = $menuRoots -contains $r
+        foreach ($l in @(Get-ChildItem -LiteralPath $r -Filter *.lnk -File -Recurse:$recurse -Force -ErrorAction SilentlyContinue)) {
+            $target = Get-ShortcutTarget $l.FullName
+            if (-not (($t.Rx -and $l.BaseName -match $t.Rx) -or (Test-PathInFolders $target $folders))) { continue }
+            try { Remove-Item -LiteralPath $l.FullName -Force -ErrorAction Stop; Write-RemoveLine "Removed shortcut $($l.FullName)" } catch {}
+            $parent = Split-Path -Parent $l.FullName
+            if ($recurse -and $parent -ne $r -and -not (Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)) {
+                Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Store app (also from the Windows image, so new users don't get it) and Windows feature
+    foreach ($n in @($t.Appx)) {
+        if (-not $n) { continue }
+        try {
+            foreach ($pp in @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { $_.DisplayName -eq $n })) {
+                $null = Remove-AppxProvisionedPackage -Online -PackageName $pp.PackageName -AllUsers -ErrorAction Stop
+                Write-RemoveLine "Removed $n from the Windows image."
+            }
+        } catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
+    }
+    foreach ($pkg in $f.Appx) {
+        try { Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop; Write-RemoveLine "Removed Store app $($pkg.Name)." }
+        catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
+    }
+    if ($f.Capability) {
+        try { $null = Remove-WindowsCapability -Online -Name $t.Capability -ErrorAction Stop; Write-RemoveLine "Removed Windows feature $($t.Capability)." }
+        catch { Write-RemoveLine "ERROR: $($_.Exception.Message)" }
+    }
+
+    $folderFail = $false
+    foreach ($folder in $folders) { if (-not (Remove-FolderHard $folder)) { $folderFail = $true } }
+
+    foreach ($e in $f.Entries) {
+        if (-not (Test-Path -LiteralPath $e.KeyPath)) { continue }
+        try { Remove-Item -LiteralPath $e.KeyPath -Recurse -Force -ErrorAction Stop; Write-RemoveLine "Removed Programs and Features entry '$($e.Name)'." }
+        catch { Write-RemoveLine "ERROR: Could not remove entry '$($e.Name)': $($_.Exception.Message)" }
+    }
+
+    Wait-WithEvents 500
+    Clear-RemoveCaches
+    $after = Find-RemoveTarget $t
+    if (-not $after.Found) { Write-RemoveLine "$($t.Name) force removed." $clrSuccess; return "success" }
+    $onlyFolders = -not ($after.Entries.Count -or $after.Services.Count -or $after.Appx.Count -or $after.Capability)
+    if ($onlyFolders -and -not $folderFail) {
+        Write-RemoveLine "$($t.Name) force removed; files that were in use are deleted at the next restart." $clrWarn
+        return "success"
+    }
+    Write-RemoveLine "ERROR: $($t.Name) is still partly on this PC ($($after.Summary))."
+    return "error"
+}
+
+# =============================================================================
 # TASK LIST  --  order controls display order in UI
 # defaultEnabled only matters for tasks where scan always returns "not-applied"
 # (e.g. MS Office).  All others are set by the startup scan.
@@ -2738,7 +3496,7 @@ function Get-TaskList {
         [PSCustomObject]@{ id="set_timezone_est";           name="Set Time Zone to Eastern (EST)";       description="Sets system time zone to Eastern Standard Time";            group="System" },
         [PSCustomObject]@{ id="power_high_performance";     name="High Performance (Optional)";          description="Switches to the High Performance power plan and turns off the disk sleep timeout"; group="System"; optional=$true },
         [PSCustomObject]@{ id="disable_hibernate";          name="No Hibernate (Optional)";              description="Turns off hibernation (removes hiberfil.sys; also turns off Fast Startup)"; group="System"; optional=$true }
-    )
+    ) + @(Get-RemoveTaskEntries)   # Remove tab cards, built from $Script:RemoveTargets
 }
 
 # =============================================================================
@@ -3003,7 +3761,7 @@ $TabDefs = @(
     [PSCustomObject]@{ Key = "config";   Title = "Configure"; Empty = "No configuration tasks." }
     [PSCustomObject]@{ Key = "optimize"; Title = "Optimize";  Empty = "No optimization tasks yet." }
     [PSCustomObject]@{ Key = "install";  Title = "Install";   Empty = "No app install tasks." }
-    [PSCustomObject]@{ Key = "remove";   Title = "Remove";    Empty = "No app removal tasks yet." }
+    [PSCustomObject]@{ Key = "remove";   Title = "Remove";    Empty = "No app removal tasks." }
 )
 $TabScroll  = @{}   # tabKey -> scrolling panel holding that tab's cards
 $TabButtons = @{}   # tabKey -> tab strip button
@@ -3017,7 +3775,11 @@ function Get-TaskTab($Task) {
     return "config"
 }
 
-function Get-ScanColor([string]$r) {
+# On the Remove tab "applied" means the app was found (it is what gets removed)
+function Get-ScanColor([string]$r, [string]$Tab = "") {
+    if ($Tab -eq "remove") {
+        switch ($r) { "applied" { return $clrWarn } "not-applied" { return $clrSuccess } "error" { return $clrDanger } default { return $clrUnknown } }
+    }
     switch ($r) {
         "applied"     { return $clrSuccess }
         "not-applied" { return $clrWarn    }
@@ -3026,7 +3788,10 @@ function Get-ScanColor([string]$r) {
         default       { return $clrUnknown }
     }
 }
-function Get-ScanLabel([string]$r) {
+function Get-ScanLabel([string]$r, [string]$Tab = "") {
+    if ($Tab -eq "remove") {
+        switch ($r) { "applied" { return "Found on this PC" } "not-applied" { return "Not found" } "error" { return "Scan error" } default { return "Not scanned yet" } }
+    }
     switch ($r) {
         "applied"     { return "Active on this system" }
         "not-applied" { return "Not active"            }
@@ -3039,16 +3804,26 @@ function Update-CardUI {
     param([string]$TaskId, [string]$ScanResult, [string]$LastChanged = "")
     $cc = $CardControls[$TaskId]
     if (-not $cc) { return }
-    $color = Get-ScanColor $ScanResult
+    $color = Get-ScanColor $ScanResult $cc.Tab
     $cc.Accent.BackColor      = $color
     $cc.StatusBadge.ForeColor = $color
-    $cc.StatusBadge.Text      = Get-ScanLabel $ScanResult
+    $cc.StatusBadge.Text      = Get-ScanLabel $ScanResult $cc.Tab
     if ($LastChanged) {
         $cc.LastChanged.Text      = "Last changed: $LastChanged"
         $cc.LastChanged.ForeColor = $clrSubtext
     }
-    if ($ScanResult -eq "applied")     { $cc.Checkbox.Checked = $true  }
-    if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
+    if ($cc.Tab -eq "remove") {
+        # Checked = "remove it", chosen by the user; the scan only clears it
+        # once the app is gone. The badge says where the app was found.
+        $tid = $TaskId -replace '^remove_', ''
+        if ($ScanResult -eq "applied" -and $Script:RemoveFound[$tid]) {
+            $cc.StatusBadge.Text = "Found: $($Script:RemoveFound[$tid])"
+        }
+        if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
+    } else {
+        if ($ScanResult -eq "applied")     { $cc.Checkbox.Checked = $true  }
+        if ($ScanResult -eq "not-applied") { $cc.Checkbox.Checked = $false }
+    }
     # Propagate to the group checkbox (Sync-GroupCheckboxFromItems defined below)
     if ($cc.Group) { Sync-GroupCheckboxFromItems -GroupName $cc.Group }
 }
@@ -3091,6 +3866,7 @@ function Select-TaskTab {
         $btn = $TabButtons[$td.Key]
         $pnl = $TabScroll[$td.Key]
         if ($td.Key -eq $Tab) {
+            $lblSubtitle.Text = if ($Tab -eq "remove") { "Checked = remove from this PC  " } else { "Checked = active on this system  " }
             $btn.BackColor = $clrAccent
             $btn.ForeColor = [System.Drawing.Color]::White
             $btn.FlatAppearance.BorderColor = $clrAccent
@@ -3581,7 +4357,15 @@ foreach ($task in $Tasks) {
     $lblBadge.Font      = $fontSmall
     $lblBadge.ForeColor = if ($noScan) { $clrSubtext } else { $clrUnknown }
     $lblBadge.Location  = New-Object System.Drawing.Point(40, 45)
-    $lblBadge.AutoSize  = $true
+    if ($tabKey -eq "remove") {
+        # Long "Found: ..." text: fixed width, cut with an ellipsis
+        $lblBadge.AutoSize     = $false
+        $lblBadge.AutoEllipsis = $true
+        $lblBadge.Size         = New-Object System.Drawing.Size(($card.Width - 48), 15)
+        $lblBadge.Anchor       = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    } else {
+        $lblBadge.AutoSize = $true
+    }
     $card.Controls.Add($lblBadge)
 
     $lblLast = New-Object System.Windows.Forms.Label
@@ -3599,6 +4383,7 @@ foreach ($task in $Tasks) {
         LastChanged = $lblLast
         NoScan      = $noScan
         Group       = $grp
+        Tab         = $tabKey
     }
 
     $cardClick = {
@@ -3637,6 +4422,127 @@ foreach ($td in $TabDefs) {
 Select-TaskTab -Tab $Script:ActiveTab
 
 # =============================================================================
+# REMOVE TAB: force remove / remove from startup dialog and right-click menu
+# =============================================================================
+# Lists the apps (all ticked) with where each was found. Runs the chosen
+# action and returns $true when anything was done.
+function Show-RemoveFallbackDialog {
+    param([string[]]$Ids, [string]$Intro)
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Remove apps"
+    $dlg.ClientSize      = New-Object System.Drawing.Size(560, 400)
+    $dlg.StartPosition   = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false; $dlg.MinimizeBox = $false
+    $dlg.BackColor       = $clrBg; $dlg.ForeColor = $clrText; $dlg.Font = $fontLabel
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text     = $Intro
+    $lbl.Location = New-Object System.Drawing.Point(12, 10)
+    $lbl.Size     = New-Object System.Drawing.Size(536, 36)
+    $dlg.Controls.Add($lbl)
+
+    $clb = New-Object System.Windows.Forms.CheckedListBox
+    $clb.Location     = New-Object System.Drawing.Point(12, 50)
+    $clb.Size         = New-Object System.Drawing.Size(536, 170)
+    $clb.BackColor    = $clrCard; $clb.ForeColor = $clrText
+    $clb.BorderStyle  = "None"
+    $clb.CheckOnClick = $true
+    $clb.HorizontalScrollbar = $true
+    foreach ($id in $Ids) {
+        $t = Get-RemoveTarget $id
+        $where = if ($Script:RemoveFound[$id]) { $Script:RemoveFound[$id] } else { "not found by the last scan" }
+        [void]$clb.Items.Add("$($t.Name)   [$where]", $true)
+    }
+    $dlg.Controls.Add($clb)
+
+    $chkForce = New-Object System.Windows.Forms.CheckBox
+    $chkForce.Text      = "Force remove: close it and delete its services, startup entries, scheduled tasks, shortcuts, program folders and Programs and Features entries"
+    $chkForce.Location  = New-Object System.Drawing.Point(12, 232)
+    $chkForce.Size      = New-Object System.Drawing.Size(536, 36)
+    $chkForce.ForeColor = $clrWarn
+    $chkForce.Checked   = $true
+    $dlg.Controls.Add($chkForce)
+
+    $chkStartup = New-Object System.Windows.Forms.CheckBox
+    $chkStartup.Text     = "Remove from startup only: delete its startup entries and scheduled tasks and set its services to Manual (the app stays installed)"
+    $chkStartup.Location = New-Object System.Drawing.Point(12, 274)
+    $chkStartup.Size     = New-Object System.Drawing.Size(536, 36)
+    $dlg.Controls.Add($chkStartup)
+    # The two are alternatives (force remove already clears startup)
+    $chkForce.Add_CheckedChanged({ if ($chkForce.Checked) { $chkStartup.Checked = $false } })
+    $chkStartup.Add_CheckedChanged({ if ($chkStartup.Checked) { $chkForce.Checked = $false } })
+
+    $lblNote = New-Object System.Windows.Forms.Label
+    $lblNote.Text      = "Force remove can't be undone. Files in use are deleted at the next restart."
+    $lblNote.ForeColor = $clrSubtext; $lblNote.Font = $fontSmall
+    $lblNote.Location  = New-Object System.Drawing.Point(12, 318)
+    $lblNote.AutoSize  = $true
+    $dlg.Controls.Add($lblNote)
+
+    $btnGo = New-Object System.Windows.Forms.Button
+    $btnGo.Text = "Run"; $btnGo.FlatStyle = "Flat"
+    $btnGo.BackColor = $clrAccent; $btnGo.ForeColor = [System.Drawing.Color]::White
+    $btnGo.FlatAppearance.BorderColor = $clrAccent
+    $btnGo.Size = New-Object System.Drawing.Size(110, 30); $btnGo.Location = New-Object System.Drawing.Point(318, 356)
+    $btnGo.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnGo)
+
+    $btnSkip = New-Object System.Windows.Forms.Button
+    $btnSkip.Text = "Leave as is"; $btnSkip.FlatStyle = "Flat"
+    $btnSkip.BackColor = $clrCard; $btnSkip.ForeColor = $clrText
+    $btnSkip.FlatAppearance.BorderColor = $clrBorder
+    $btnSkip.Size = New-Object System.Drawing.Size(110, 30); $btnSkip.Location = New-Object System.Drawing.Point(438, 356)
+    $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnSkip)
+    $dlg.AcceptButton = $btnGo; $dlg.CancelButton = $btnSkip
+
+    $answer  = $dlg.ShowDialog($Form)
+    $force   = $chkForce.Checked
+    $startup = $chkStartup.Checked
+    $picked  = @(); for ($i = 0; $i -lt $Ids.Count; $i++) { if ($clb.GetItemChecked($i)) { $picked += $Ids[$i] } }
+    $dlg.Dispose()
+    if ($answer -ne [System.Windows.Forms.DialogResult]::OK -or $picked.Count -eq 0 -or (-not $force -and -not $startup)) {
+        Write-RemoveLine "Left as is." $clrSubtext
+        return $false
+    }
+    if ($force) {
+        $names = ($picked | ForEach-Object { "    - $((Get-RemoveTarget $_).Name)" }) -join "`n"
+        $ok = [System.Windows.Forms.MessageBox]::Show($Form,
+            "Force remove deletes these apps' files, services and entries and can't be undone:`n`n$names`n`nContinue?",
+            "Force remove?", [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($ok -ne [System.Windows.Forms.DialogResult]::Yes) { Write-RemoveLine "Force remove cancelled." $clrSubtext; return $false }
+    }
+    foreach ($id in $picked) {
+        $r = if ($force) { Remove-TargetForcibly $id } else { Remove-TargetFromStartup $id }
+        Write-Log "Remove fallback [$id]: $(if ($force) { 'force' } else { 'startup' }) -> $r"
+    }
+    return $true
+}
+
+# Right-click any Remove card for the same options without uninstalling first
+$ctxRemove = New-Object System.Windows.Forms.ContextMenuStrip
+$miRemoveFallback = $ctxRemove.Items.Add("Force remove / remove from startup...")
+$miRemoveFallback.Add_Click({
+    $src = $ctxRemove.SourceControl
+    while ($src -and -not ($src.Tag -is [string] -and $src.Tag -like "remove_*")) { $src = $src.Parent }
+    if (-not $src -or $Script:ScanBusy) { return }
+    $id = $src.Tag.Substring(7)
+    $Script:ScanBusy = $true; $btnScan.Enabled = $false; $btnApply.Enabled = $false
+    $did = Show-RemoveFallbackDialog -Ids @($id) -Intro "Force remove or take this app out of startup. To uninstall it normally, check it and click Apply Changes instead."
+    if ($did) { $null = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs @("remove") }
+    $btnScan.Enabled = $true; $btnApply.Enabled = $true; $Script:ScanBusy = $false
+})
+foreach ($tid in @($CardControls.Keys)) {
+    if ($tid -notlike "remove_*") { continue }
+    $card = $CardControls[$tid].Accent.Parent
+    $card.Tag = $tid
+    $card.ContextMenuStrip = $ctxRemove
+    foreach ($ctrl in $card.Controls) { $ctrl.ContextMenuStrip = $ctxRemove }
+}
+
+# =============================================================================
 # SHARED: full scan pass
 # =============================================================================
 function Invoke-ScanAll {
@@ -3647,6 +4553,7 @@ function Invoke-ScanAll {
     # keeps slow winget checks for Install out of startup.
     if (-not $Tabs) { $Tabs = @($Script:ScannedTabs.Keys) + $Script:ActiveTab | Select-Object -Unique }
     foreach ($tk in $Tabs) { $Script:ScannedTabs[$tk] = $true }
+    if ($Tabs -contains "remove") { Clear-RemoveCaches }   # read installed apps fresh once per scan
     $directHkcu = Test-HkcuDirectRead
 
     # Split tasks into two explicit groups instead of running everything
@@ -3712,8 +4619,9 @@ function Invoke-ScanAll {
         if ($OutputBox) {
             $OutputBox.SelectionColor = $clrSubtext
             $OutputBox.AppendText("$taskNum of $totalCount`: [$($Task.name)] ")
-            $OutputBox.SelectionColor = Get-ScanColor $Result
-            $OutputBox.AppendText("$(Get-ScanLabel $Result)`r`n")
+            $taskTab = Get-TaskTab $Task
+            $OutputBox.SelectionColor = Get-ScanColor $Result $taskTab
+            $OutputBox.AppendText("$(Get-ScanLabel $Result $taskTab)`r`n")
             $OutputBox.ScrollToCaret()
         }
         if ($lblStatus) {
@@ -3800,7 +4708,10 @@ function Set-ActiveTabChecks {
     foreach ($task in $VisibleTasks) {
         if ((Get-TaskTab $task) -ne $Script:ActiveTab) { continue }
         if (-not $CheckBoxes[$task.id]) { continue }
-        $CheckBoxes[$task.id].Checked = if ($RecommendedOnly) { -not (Test-TaskOptional $task) } else { $Checked }
+        $want = if ($RecommendedOnly) { -not (Test-TaskOptional $task) } else { $Checked }
+        # Remove tab: only apps that were found can be ticked for removal
+        if ((Get-TaskTab $task) -eq "remove" -and $ScanResults[$task.id] -ne "applied") { $want = $false }
+        $CheckBoxes[$task.id].Checked = $want
     }
 }
 $btnCheckRecommended.Add_Click({ Set-ActiveTabChecks -Checked $true -RecommendedOnly })
@@ -3847,6 +4758,14 @@ $btnApply.Add_Click({
         $win11Only  = $task.PSObject.Properties["win11Only"] -and $task.win11Only
 
         if ($win11Only -and -not $Script:Is_Win11) { $noChange.Add("$($task.name) (Windows 11 only - skipped)"); continue }
+
+        # Remove tab: checked = remove it, if it was found
+        if ((Get-TaskTab $task) -eq "remove") {
+            if (-not $cbChecked) { continue }
+            if ($scanResult -eq "applied") { $toApply.Add($task) }
+            else { $noChange.Add("$($task.name) (not found)") }
+            continue
+        }
 
         if ($noScan) {
             # noScan tasks: checked = user wants to install, unchecked = skip
@@ -3895,6 +4814,37 @@ $btnApply.Add_Click({
         }
     }
 
+    # Removing apps (Remove tab) also asks first: Yes / No (skip them) / Cancel
+    $toRemove = @($toApply | Where-Object { (Get-TaskTab $_) -eq "remove" })
+    if ($toRemove.Count -gt 0) {
+        $appList = ($toRemove | ForEach-Object { "    - $($_.name -replace '^Remove ', '' -replace ' \(Optional\)$', '')" }) -join "`n"
+        $others  = $toApply.Count + $toRevert.Count - $toRemove.Count
+        $msg = "Apply Changes will UNINSTALL these app(s) from this computer with their own uninstallers:`n`n$appList`n`n" +
+               "If an uninstall fails you can then force remove it or take it out of startup.`n`n" +
+               "Yes = remove them`n" +
+               "No = keep them" + $(if ($others -gt 0) { " ($others other change(s) still apply)" } else { "" }) + "`n" +
+               "Cancel = make no changes"
+        $answer = [System.Windows.Forms.MessageBox]::Show($Form, $msg, "Remove apps?",
+            [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button1)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) {
+            $lblStatus.Text = "Apply cancelled. No changes made."; $lblStatus.ForeColor = $clrSubtext
+            return
+        }
+        if ($answer -eq [System.Windows.Forms.DialogResult]::No) {
+            foreach ($task in $toRemove) {
+                [void]$toApply.Remove($task)
+                $noChange.Add("$($task.name) (kept)")
+            }
+            $toRemove = @()
+            if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
+                $lblStatus.Text = "Apps kept. No changes made."; $lblStatus.ForeColor = $clrSubtext
+                return
+            }
+        }
+    }
+
     if ($toApply.Count -eq 0 -and $toRevert.Count -eq 0) {
         [System.Windows.Forms.MessageBox]::Show(
             "No changes detected.`n`nCheckboxes match the current system state.`nToggle a checkbox then click Apply Changes.",
@@ -3921,13 +4871,17 @@ $btnApply.Add_Click({
     # the batch has actually been flushed and we know the real outcome.
     Start-HkcuWriteDefer
     $provisional = @{}   # taskId -> @{ Name; Action; Result }
+    $failedRemoveIds = [System.Collections.Generic.List[string]]::new()   # Remove tab apps whose uninstall failed
 
     foreach ($task in $toApply) {
         $result = Invoke-Change -TaskId $task.id -TaskName $task.name -Action "apply" -OutputBox $txtOutput -StatusLabel $lblStatus
         $provisional[$task.id] = @{ Name = $task.name; Action = "applied" }
         $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
         if ($result -eq "success") { Update-State $State $task.id @{ LastChanged=$ts; LastAction="applied" }; $successCount++ }
-        else { $failCount++; $provisional.Remove($task.id) }   # already a hard failure, not provisional
+        else {
+            $failCount++; $provisional.Remove($task.id)   # already a hard failure, not provisional
+            if ((Get-TaskTab $task) -eq "remove") { $failedRemoveIds.Add(($task.id -replace '^remove_', '')) }
+        }
     }
     foreach ($task in $toRevert) {
         $result = Invoke-Change -TaskId $task.id -TaskName $task.name -Action "revert" -OutputBox $txtOutput -StatusLabel $lblStatus
@@ -3954,6 +4908,14 @@ $btnApply.Add_Click({
         $txtOutput.SelectionColor = $clrText
     }
     Reset-HkcuBatch
+
+    # Uninstalls that failed: offer force remove / remove from startup
+    if ($failedRemoveIds.Count -gt 0) {
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("`r`n$($failedRemoveIds.Count) app(s) could not be uninstalled normally.`r`n")
+        $did = Show-RemoveFallbackDialog -Ids @($failedRemoveIds) -Intro "These apps could not be uninstalled with their own uninstaller. Choose what to do with the ticked ones:"
+        if ($did) { $txtOutput.SelectionColor = $clrSubtext; $txtOutput.AppendText("(The summary below counts the first uninstall attempt; the verify scan shows what is left.)`r`n") }
+    }
     if ($noChange.Count -gt 0) {
         $txtOutput.SelectionColor = $clrSubtext
         $txtOutput.AppendText("`r`nSkipped (no change): $($noChange -join ', ')`r`n")
@@ -3971,6 +4933,8 @@ $btnApply.Add_Click({
     [System.Windows.Forms.Application]::DoEvents()
     # Re-check only the tabs that had changes, not every task
     $changedTabs = @(@($toApply) + @($toRevert) | ForEach-Object { Get-TaskTab $_ } | Select-Object -Unique)
+    # Removing apps can change what the Install tab shows too
+    if ($changedTabs -contains "remove" -and $Script:ScannedTabs["install"] -and $changedTabs -notcontains "install") { $changedTabs += "install" }
     $counts = Invoke-ScanAll -OutputBox $txtOutput -Silent $true -Tabs $changedTabs
     $verify = "Verified: $($counts.Applied) active, $($counts.Pending) inactive"
     if ($counts.Errors -gt 0) { $verify += ", $($counts.Errors) errors" }
