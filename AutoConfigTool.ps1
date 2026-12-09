@@ -2689,11 +2689,15 @@ function Remove-LegacyPolicyValues {
 # =============================================================================
 # Each entry in $Script:RemoveTargets becomes a card on the Remove tab
 # (task id remove_<Id>), grouped as Remote Access / Browsers / Other.
-# On the Remove tab a checked box means "remove this app" (not "active"):
-#   Scan   -> "applied" when the app is found, "not-applied" when it isn't.
-#             The card shows where it was found; the box is never ticked by
-#             the scan. Check Recommended ticks the found, non-optional apps.
-#   Apply  -> checked + found: uninstall it (asks first, Yes/No/Cancel).
+# On the Remove tab a checked box means "act on this app" (not "active").
+# Scan-RemoveTarget sets $Script:RemoveState per app, shown by Update-CardUI:
+#   installed -> red card, checked (optional apps unchecked): Apply runs its
+#                uninstaller
+#   traces    -> yellow card, unchecked: not installed but leftovers remain;
+#                check it and Apply to delete them (warns about log data)
+#   clean     -> green card, checked and greyed out: nothing to do
+# Scan_ returns "applied" for installed/traces and "not-applied" for clean.
+# Apply asks first (Yes/No/Cancel), listing uninstalls and trace deletions.
 #
 # FINDING AN APP (Find-RemoveTarget) looks in all of these:
 #   - Programs and Features: HKLM (64- and 32-bit) and every loaded user hive,
@@ -2730,8 +2734,10 @@ function Remove-LegacyPolicyValues {
 #                          logs) are kept and reported as traces.
 #
 # TRACES (Get-TargetTraces): folders with no program left and Windows
-# Prefetch entries show an app was here before. They don't count as found;
-# the card turns amber and the scan output lists them.
+# Prefetch entries show an app was here before. They don't count as
+# installed; the card turns yellow and the scan output lists them. Force
+# remove keeps them; only Apply on a checked yellow card deletes them
+# (Remove-TargetTraces).
 #   Remove from startup -> delete its Run entries, Startup shortcuts and
 #                          scheduled tasks; set its services to Manual.
 # The same dialog is on each Remove card's right-click menu.
@@ -3057,12 +3063,7 @@ function Invoke-AppUninstaller($App, [bool]$Silent) {
     return "error"
 }
 
-# ── Startup entries ───────────────────────────────────────────────────────────
-# Removes what starts the app automatically: Run / RunOnce values (machine,
-# 32-bit and every loaded user), Startup folder shortcuts, non-Microsoft
-# scheduled tasks and services whose program is inside the app's folder.
-# Services are deleted with -DeleteServices (force remove); otherwise they
-# are stopped and set to Manual so they no longer start with Windows.
+# Target path of a .lnk shortcut (empty if it can't be read)
 function Get-ShortcutTarget([string]$Lnk) {
     try {
         if (-not $Script:WshShell) { $Script:WshShell = New-Object -ComObject WScript.Shell }
@@ -3441,15 +3442,15 @@ function Write-RemoveEvidence {
     $traced = @($Script:RemoveTargets | Where-Object { @($Script:RemoveTraces[$_.Id] | Where-Object { $_ }).Count -gt 0 })
     if ($traced.Count -gt 0) {
         $txtOutput.SelectionColor = $clrWarn
-        $txtOutput.AppendText("`r`nTraces of past installs (logs and leftovers are left in place):`r`n")
+        $txtOutput.AppendText("`r`nTraces of past installs (check the yellow card and Apply to delete them):`r`n")
         foreach ($t in $traced) {
             $tr = @($Script:RemoveTraces[$t.Id] | Where-Object { $_ })
             $txtOutput.SelectionColor = $clrWarn
             $txtOutput.AppendText("  $($t.Name):`r`n")
             $txtOutput.SelectionColor = $clrText
-            foreach ($line in ($tr | Select-Object -First 10)) { $txtOutput.AppendText("    - $line`r`n") }
+            foreach ($line in ($tr | Select-Object -First 10)) { $txtOutput.AppendText("    - $($line.Text)`r`n") }
             if ($tr.Count -gt 10) { $txtOutput.AppendText("    ... and $($tr.Count - 10) more (see the log)`r`n") }
-            foreach ($line in $tr) { Write-Log "Remove scan trace [$($t.Id)]: $line" }
+            foreach ($line in $tr) { Write-Log "Remove scan trace [$($t.Id)]: $($line.Text)" }
         }
     }
     if ($found.Count -eq 0) {
@@ -3483,7 +3484,8 @@ function Write-RemoveEvidence {
 # (Local, Roaming, LocalLow), plus the target's own Folders.
 $Script:TraceDirCache  = $null
 $Script:PrefetchCache  = $null
-$Script:RemoveTraces   = @{}   # target id -> list of trace lines
+$Script:RemoveTraces   = @{}   # target id -> list of traces (Kind, Path, Text)
+$Script:RemoveState    = @{}   # target id -> installed | traces | clean (set by Scan-RemoveTarget)
 
 function Get-TraceDirCandidates {
     if ($Script:TraceDirCache) { return $Script:TraceDirCache }
@@ -3508,7 +3510,7 @@ function Get-TraceDirCandidates {
 function Get-PrefetchEntries {
     if ($Script:PrefetchCache) { return $Script:PrefetchCache }
     $Script:PrefetchCache = @(Get-ChildItem -LiteralPath "$env:SystemRoot\Prefetch" -Filter *.pf -File -ErrorAction SilentlyContinue |
-        ForEach-Object { [PSCustomObject]@{ Exe = ($_.Name -replace '-[0-9A-F]{8}\.pf$', ''); LastRun = $_.LastWriteTime } })
+        ForEach-Object { [PSCustomObject]@{ Exe = ($_.Name -replace '-[0-9A-F]{8}\.pf$', ''); LastRun = $_.LastWriteTime; Path = $_.FullName } })
     return $Script:PrefetchCache
 }
 
@@ -3516,7 +3518,7 @@ function Test-FolderHasProgram([string]$Folder) {
     return @(Get-ChildItem -LiteralPath $Folder -Filter *.exe -File -Recurse -Depth 3 -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
 }
 
-# Trace lines for one target (folders without a program, Prefetch entries)
+# Traces for one target: objects with Kind (Folder / Prefetch), Path, Text
 function Get-TargetTraces($Target, $Found) {
     $rx = if ($Target.FileRx) { $Target.FileRx } else { $Target.Rx }
     $lines = @()
@@ -3533,13 +3535,14 @@ function Get-TargetTraces($Target, $Found) {
     }
     foreach ($d in $dirs) {
         $when = ""; try { $when = (Get-Item -LiteralPath $d -Force -ErrorAction Stop).LastWriteTime.ToString("yyyy-MM-dd") } catch {}
-        $lines += "Leftover folder (no program in it, left in place): $d" + $(if ($when) { " (last changed $when)" } else { "" })
+        $lines += [PSCustomObject]@{ Kind = "Folder"; Path = $d
+                                     Text = "Leftover folder (no program in it): $d" + $(if ($when) { " (last changed $when)" } else { "" }) }
     }
     $pfRx = if ($Target.ProcRx) { $Target.ProcRx } else { $rx }
     if ($pfRx) {
         foreach ($p in (Get-PrefetchEntries)) {
             $base = $p.Exe -replace '\.EXE$', ''
-            if ($base -match $pfRx -or ($rx -and $base -match $rx)) { $lines += "Ran on this PC: $($p.Exe), last run $($p.LastRun.ToString('yyyy-MM-dd HH:mm')) (Windows Prefetch)" }
+            if ($base -match $pfRx -or ($rx -and $base -match $rx)) { $lines += [PSCustomObject]@{ Kind = "Prefetch"; Path = $p.Path; Text = "Ran on this PC: $($p.Exe), last run $($p.LastRun.ToString('yyyy-MM-dd HH:mm')) (Windows Prefetch $($p.Path))" } }
         }
     }
     return $lines
@@ -3616,8 +3619,12 @@ function Scan-RemoveTarget([string]$Id) {
     $f = Find-RemoveTarget $t
     $Script:RemoveFound[$Id] = $f.Summary
     $Script:RemoveEvidence[$Id] = $f.Evidence
-    $Script:RemoveTraces[$Id]   = @(Get-TargetTraces $t $f)
-    if ($f.Found) { return "applied" } else { return "not-applied" }
+    $Script:RemoveTraces[$Id]   = @(Get-TargetTraces $t $f | Where-Object { $_ })
+    # installed -> red, checked (uninstall on Apply)
+    # traces    -> yellow, unchecked (check + Apply deletes the leftovers)
+    # clean     -> green, checked and greyed out (nothing to do)
+    $Script:RemoveState[$Id] = if ($f.Found) { "installed" } elseif ($Script:RemoveTraces[$Id].Count -gt 0) { "traces" } else { "clean" }
+    if ($Script:RemoveState[$Id] -eq "clean") { return "not-applied" } else { return "applied" }
 }
 
 function Stop-TargetProcesses($Target, [string[]]$Folders, [string[]]$Files = @()) {
@@ -3644,6 +3651,7 @@ function Test-RefersToTarget([string]$Text, [string[]]$Folders, [string[]]$Files
 
 # ── Uninstall (Apply) ─────────────────────────────────────────────────────────
 function Invoke-RemoveTarget([string]$Id) {
+    if ($Script:RemoveState[$Id] -eq "traces") { return Remove-TargetTraces $Id }
     $t = Get-RemoveTarget $Id
     Clear-RemoveCaches
     $f = Find-RemoveTarget $t
@@ -3679,6 +3687,31 @@ function Invoke-RemoveTarget([string]$Id) {
     if (-not $after.Found) { Write-RemoveLine "$($t.Name) removed." $clrSuccess; return "success" }
     Write-RemoveLine "ERROR: $($t.Name) is still on this PC ($($after.Summary))."
     foreach ($line in ($after.Evidence | Select-Object -First 8)) { Write-RemoveLine "    - $line" $clrSubtext }
+    return "error"
+}
+
+# ── Delete traces (checked yellow card + Apply) ──────────────────────────────
+# Deletes the leftover folders and Prefetch entries the last scan listed for
+# an app that is no longer installed. The user was warned this deletes logs.
+function Remove-TargetTraces([string]$Id) {
+    $t = Get-RemoveTarget $Id
+    Clear-RemoveCaches
+    $f = Find-RemoveTarget $t
+    if ($f.Found) { Write-RemoveLine "ERROR: $($t.Name) is installed again ($($f.Summary)); scan and uninstall it first."; return "error" }
+    $traces = @(Get-TargetTraces $t $f | Where-Object { $_ })
+    if ($traces.Count -eq 0) { Write-RemoveLine "No traces of $($t.Name) left." $clrSubtext; return "success" }
+    $ok = $true
+    foreach ($tr in $traces) {
+        if ($tr.Kind -eq "Folder") {
+            if (-not (Test-SafeAppFolder $tr.Path)) { Write-RemoveLine "ERROR: Refusing to delete protected folder $($tr.Path)"; $ok = $false; continue }
+            if (-not (Remove-FolderHard $tr.Path)) { $ok = $false }
+        } else {
+            try { Remove-Item -LiteralPath $tr.Path -Force -ErrorAction Stop; Write-RemoveLine "Deleted $($tr.Path)" }
+            catch { Write-RemoveLine "ERROR: Could not delete $($tr.Path): $($_.Exception.Message)"; $ok = $false }
+        }
+    }
+    Clear-RemoveCaches
+    if ($ok) { Write-RemoveLine "Traces of $($t.Name) deleted." $clrSuccess; return "success" }
     return "error"
 }
 
@@ -4215,9 +4248,12 @@ function Get-TaskTab($Task) {
 }
 
 # On the Remove tab "applied" means the app was found (it is what gets removed)
-function Get-ScanColor([string]$r, [string]$Tab = "") {
+function Get-ScanColor([string]$r, [string]$Tab = "", [string]$TaskId = "") {
     if ($Tab -eq "remove") {
-        switch ($r) { "applied" { return $clrWarn } "not-applied" { return $clrSuccess } "error" { return $clrDanger } default { return $clrUnknown } }
+        if ($r -eq "error") { return $clrDanger }
+        switch ($Script:RemoveState[($TaskId -replace '^remove_', '')]) {
+            "installed" { return $clrDanger } "traces" { return $clrWarn } "clean" { return $clrSuccess } default { return $clrUnknown }
+        }
     }
     switch ($r) {
         "applied"     { return $clrSuccess }
@@ -4227,9 +4263,12 @@ function Get-ScanColor([string]$r, [string]$Tab = "") {
         default       { return $clrUnknown }
     }
 }
-function Get-ScanLabel([string]$r, [string]$Tab = "") {
+function Get-ScanLabel([string]$r, [string]$Tab = "", [string]$TaskId = "") {
     if ($Tab -eq "remove") {
-        switch ($r) { "applied" { return "Found on this PC" } "not-applied" { return "Not found" } "error" { return "Scan error" } default { return "Not scanned yet" } }
+        if ($r -eq "error") { return "Scan error" }
+        switch ($Script:RemoveState[($TaskId -replace '^remove_', '')]) {
+            "installed" { return "Installed" } "traces" { return "Not installed, traces left" } "clean" { return "Not on this PC" } default { return "Not scanned yet" }
+        }
     }
     switch ($r) {
         "applied"     { return "Active on this system" }
@@ -4243,29 +4282,38 @@ function Update-CardUI {
     param([string]$TaskId, [string]$ScanResult, [string]$LastChanged = "")
     $cc = $CardControls[$TaskId]
     if (-not $cc) { return }
-    $color = Get-ScanColor $ScanResult $cc.Tab
+    $color = Get-ScanColor $ScanResult $cc.Tab $TaskId
     $cc.Accent.BackColor      = $color
     $cc.StatusBadge.ForeColor = $color
-    $cc.StatusBadge.Text      = Get-ScanLabel $ScanResult $cc.Tab
+    $cc.StatusBadge.Text      = Get-ScanLabel $ScanResult $cc.Tab $TaskId
     if ($LastChanged) {
         $cc.LastChanged.Text      = "Last changed: $LastChanged"
         $cc.LastChanged.ForeColor = $clrSubtext
     }
     if ($cc.Tab -eq "remove") {
-        # Checked = "remove it", chosen by the user; the scan only clears it
-        # once the app is gone. The badge says where the app was found.
-        $tid = $TaskId -replace '^remove_', ''
-        if ($ScanResult -eq "applied" -and $Script:RemoveFound[$tid]) {
-            $cc.StatusBadge.Text = "Found: $($Script:RemoveFound[$tid])"
-        }
-        if ($ScanResult -eq "not-applied") {
-            $cc.Checkbox.Checked = $false
-            $tr = @($Script:RemoveTraces[$tid] | Where-Object { $_ })
-            if ($tr.Count -gt 0) {
-                # Not installed, but it was here before
-                $cc.StatusBadge.Text      = "Not installed, but $($tr.Count) trace(s) of a past install (see output)"
-                $cc.StatusBadge.ForeColor = $clrWarn
-                $cc.Accent.BackColor      = $clrWarn
+        # Remove tab cards (checked = act on it):
+        #   installed -> red,    checked (optional apps unchecked), uninstall on Apply
+        #   traces    -> yellow, unchecked; check + Apply deletes the leftovers
+        #   clean     -> green,  checked and greyed out, nothing to do
+        $tid   = $TaskId -replace '^remove_', ''
+        $state = if ($ScanResult -eq "error") { "error" } else { $Script:RemoveState[$tid] }
+        $clean = ($state -eq "clean")
+        $cc.Checkbox.Enabled = -not $clean
+        if ($cc.NameLabel) { $cc.NameLabel.ForeColor = if ($clean) { $clrUnknown } else { $clrText } }
+        switch ($state) {
+            "installed" {
+                $cc.StatusBadge.Text = "Installed: $($Script:RemoveFound[$tid])"
+                $task = $Tasks | Where-Object { $_.id -eq $TaskId } | Select-Object -First 1
+                $cc.Checkbox.Checked = -not (Test-TaskOptional $task)
+            }
+            "traces" {
+                $n = @($Script:RemoveTraces[$tid] | Where-Object { $_ }).Count
+                $cc.StatusBadge.Text = "Not installed, $n trace(s) left (check and Apply to delete them; see output)"
+                $cc.Checkbox.Checked = $false
+            }
+            "clean" {
+                $cc.StatusBadge.Text = "Not on this PC (no traces)"
+                $cc.Checkbox.Checked = $true
             }
         }
     } else {
@@ -4715,7 +4763,7 @@ foreach ($task in $Tasks) {
             $wantChecked = ($s.CheckState -ne [System.Windows.Forms.CheckState]::Unchecked)
             foreach ($tid in ($Tasks | Where-Object { $TaskGroupKey[$_.id] -eq $myGroup } |
                     ForEach-Object { $_.id })) {
-                if ($CheckBoxes[$tid]) { $CheckBoxes[$tid].Checked = $wantChecked }
+                if ($CheckBoxes[$tid] -and $CheckBoxes[$tid].Enabled) { $CheckBoxes[$tid].Checked = $wantChecked }
             }
             # Force binary state after a direct header click (skip indeterminate)
             $s.Tag = "syncing"
@@ -4837,13 +4885,14 @@ foreach ($task in $Tasks) {
         NoScan      = $noScan
         Group       = $grp
         Tab         = $tabKey
+        NameLabel   = $lblName
     }
 
     $cardClick = {
         param($s, $e)
         $target = if ($s -is [System.Windows.Forms.Panel]) { $s } else { $s.Parent }
         foreach ($ctrl in $target.Controls) {
-            if ($ctrl -is [System.Windows.Forms.CheckBox]) { $ctrl.Checked = -not $ctrl.Checked; break }
+            if ($ctrl -is [System.Windows.Forms.CheckBox]) { if ($ctrl.Enabled) { $ctrl.Checked = -not $ctrl.Checked }; break }
         }
     }
     $card.Add_Click($cardClick)
@@ -5073,8 +5122,8 @@ function Invoke-ScanAll {
             $OutputBox.SelectionColor = $clrSubtext
             $OutputBox.AppendText("$taskNum of $totalCount`: [$($Task.name)] ")
             $taskTab = Get-TaskTab $Task
-            $OutputBox.SelectionColor = Get-ScanColor $Result $taskTab
-            $OutputBox.AppendText("$(Get-ScanLabel $Result $taskTab)`r`n")
+            $OutputBox.SelectionColor = Get-ScanColor $Result $taskTab $Task.id
+            $OutputBox.AppendText("$(Get-ScanLabel $Result $taskTab $Task.id)`r`n")
             $OutputBox.ScrollToCaret()
         }
         if ($lblStatus) {
@@ -5164,8 +5213,9 @@ function Set-ActiveTabChecks {
         if ((Get-TaskTab $task) -ne $Script:ActiveTab) { continue }
         if (-not $CheckBoxes[$task.id]) { continue }
         $want = if ($RecommendedOnly) { -not (Test-TaskOptional $task) } else { $Checked }
-        # Remove tab: only apps that were found can be ticked for removal
-        if ((Get-TaskTab $task) -eq "remove" -and $ScanResults[$task.id] -ne "applied") { $want = $false }
+        if (-not $CheckBoxes[$task.id].Enabled) { continue }   # greyed out (Remove tab: nothing on this PC)
+        # Remove tab: Recommended ticks installed apps only (not traces)
+        if ((Get-TaskTab $task) -eq "remove" -and $RecommendedOnly -and $Script:RemoveState[($task.id -replace '^remove_', '')] -ne "installed") { $want = $false }
         $CheckBoxes[$task.id].Checked = $want
     }
 }
@@ -5230,11 +5280,10 @@ $btnApply.Add_Click({
 
         if ($win11Only -and -not $Script:Is_Win11) { $noChange.Add("$($task.name) (Windows 11 only - skipped)"); continue }
 
-        # Remove tab: checked = remove it, if it was found
+        # Remove tab: checked + installed -> uninstall; checked + traces -> delete them
         if ((Get-TaskTab $task) -eq "remove") {
-            if (-not $cbChecked) { continue }
-            if ($scanResult -eq "applied") { $toApply.Add($task) }
-            else { $noChange.Add("$($task.name) (not found)") }
+            if (-not $cbChecked -or $scanResult -eq "error") { continue }
+            if ($Script:RemoveState[($task.id -replace '^remove_', '')] -in "installed", "traces") { $toApply.Add($task) }
             continue
         }
 
@@ -5288,14 +5337,24 @@ $btnApply.Add_Click({
     # Removing apps (Remove tab) also asks first: Yes / No (skip them) / Cancel
     $toRemove = @($toApply | Where-Object { (Get-TaskTab $_) -eq "remove" })
     if ($toRemove.Count -gt 0) {
-        $appList = ($toRemove | ForEach-Object { "    - $($_.name -replace '^Remove ', '' -replace ' \(Optional\)$', '')" }) -join "`n"
-        $others  = $toApply.Count + $toRevert.Count - $toRemove.Count
-        $msg = "Apply Changes will UNINSTALL these app(s) from this computer with their own uninstallers:`n`n$appList`n`n" +
-               "If an uninstall fails you can then force remove it or take it out of startup.`n`n" +
+        $shortName = { param($tk) $tk.name -replace '^Remove ', '' -replace ' \(Optional\)$', '' }
+        $uninst = @($toRemove | Where-Object { $Script:RemoveState[($_.id -replace '^remove_', '')] -eq "installed" })
+        $clean  = @($toRemove | Where-Object { $Script:RemoveState[($_.id -replace '^remove_', '')] -eq "traces" })
+        $others = $toApply.Count + $toRevert.Count - $toRemove.Count
+        $msg = ""
+        if ($uninst.Count) {
+            $msg += "UNINSTALL with their own uninstallers:`n" + (($uninst | ForEach-Object { "    - $(& $shortName $_)" }) -join "`n") + "`n" +
+                    "(If an uninstall fails you can then force remove it or take it out of startup.)`n`n"
+        }
+        if ($clean.Count) {
+            $msg += "DELETE all leftover traces (folders and Prefetch entries) of:`n" + (($clean | ForEach-Object { "    - $(& $shortName $_)" }) -join "`n") + "`n" +
+                    "WARNING: this deletes the apps' log files and the record that they ran here. Keep a copy first if you may need it as evidence.`n`n"
+        }
+        $msg = "Apply Changes will:`n`n" + $msg +
                "Yes = remove them`n" +
                "No = keep them" + $(if ($others -gt 0) { " ($others other change(s) still apply)" } else { "" }) + "`n" +
                "Cancel = make no changes"
-        $answer = [System.Windows.Forms.MessageBox]::Show($Form, $msg, "Remove apps?",
+        $answer = [System.Windows.Forms.MessageBox]::Show($Form, $msg, $(if ($clean.Count) { "Remove apps and delete traces?" } else { "Remove apps?" }),
             [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
             [System.Windows.Forms.MessageBoxIcon]::Warning,
             [System.Windows.Forms.MessageBoxDefaultButton]::Button1)
