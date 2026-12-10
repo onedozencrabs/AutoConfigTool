@@ -338,6 +338,66 @@ function Get-HkcuFailedTaskIds {
     return $failed.Keys
 }
 
+# ── De-elevated task plumbing (shared by the HKCU batch and winget-as-user) ──
+# Helper files used to live in the elevated process's %TEMP%. That broke on
+# some PCs: when the elevated token belongs to a different account than the
+# signed-in user (e.g. a standard user typing admin credentials at the UAC
+# prompt) that folder is the admin's private Temp, and security software
+# often deletes a random .vbs dropped in %TEMP% before wscript gets to it.
+# Either way wscript popped up "can't find script file ...AutoConfigTool_HKCU_*.vbs".
+# So: one work folder under ProgramData that the signed-in user is explicitly
+# allowed to use, a task registered to run AS that user (not as whoever is
+# elevated), and a direct-PowerShell fallback if the .vbs has vanished anyway.
+$Script:UserTaskDir = $null
+function Get-UserTaskDir {
+    if ($Script:UserTaskDir -and (Test-Path -LiteralPath $Script:UserTaskDir)) { return $Script:UserTaskDir }
+    $dir = Join-Path $env:ProgramData "AutoConfigTool\UserTasks"
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+        $sid = Get-InteractiveUserSid
+        if ($sid) { $null = icacls $dir /grant "*$($sid):(OI)(CI)M" /Q 2>&1 }
+        $Script:UserTaskDir = $dir
+    } catch {
+        $Script:UserTaskDir = $env:TEMP   # last resort: old behaviour
+    }
+    return $Script:UserTaskDir
+}
+
+# Registers and starts a one-shot task that runs $Execute $Argument as the
+# signed-in user, non-elevated, even on battery. Returns $true if it started.
+function Start-InteractiveUserTask {
+    param([string]$TaskName, [string]$Execute, [string]$Argument)
+    try {
+        $account = $null
+        $sid = Get-InteractiveUserSid
+        if ($sid) {
+            try { $account = ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount]).Value } catch {}
+        }
+        if (-not $account) { $account = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName }
+        if (-not $account) { throw "no signed-in user found" }
+
+        $action    = New-ScheduledTaskAction -Execute $Execute -Argument $Argument
+        $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Hidden `
+                        -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        return $true
+    } catch {
+        # Fallback: the old schtasks route (runs as the elevated account).
+        $tr = if ($Argument) { "`"$Execute`" $Argument" } else { "`"$Execute`"" }
+        $null = schtasks /Create /TN $TaskName /TR $tr /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $null = schtasks /Run /TN $TaskName 2>&1
+        return ($LASTEXITCODE -eq 0)
+    }
+}
+function Remove-InteractiveUserTask {
+    param([string]$TaskName)
+    try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop }
+    catch { $null = schtasks /Delete /TN $TaskName /F 2>&1 }
+}
+
 # Runs a combined multi-request PowerShell snippet ONCE via a single one-shot
 # Scheduled Task (/RL LIMITED) as the interactive user, then deletes the task
 # immediately. Nothing is left running or scheduled afterward.
@@ -350,9 +410,10 @@ function Invoke-AsInteractiveUserOneShot {
 
     $tag      = [System.IO.Path]::GetRandomFileName() -replace '\.', ''
     $taskName = "AutoConfigTool_HKCU_$tag"
-    $scriptFile = "$env:TEMP\$taskName.ps1"
-    $vbsFile    = "$env:TEMP\$taskName.vbs"
-    $outFile    = "$env:TEMP\$taskName.out.txt"
+    $workDir    = Get-UserTaskDir
+    $scriptFile = "$workDir\$taskName.ps1"
+    $vbsFile    = "$workDir\$taskName.vbs"
+    $outFile    = "$workDir\$taskName.out.txt"
     $doneFile   = "$outFile.done"
 
     $wrapper = @"
@@ -381,9 +442,22 @@ objShell.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass 
     [System.IO.File]::WriteAllText($vbsFile, $vbsContent, [System.Text.Encoding]::ASCII)
 
     try {
-        $taskCmd = "wscript.exe `"$vbsFile`""
-        $null = schtasks /Create /TN $taskName /TR $taskCmd /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
-        $null = schtasks /Run /TN $taskName 2>&1
+        # If the .vbs is already gone (security software removed it) or
+        # wscript isn't there, launch PowerShell directly instead: a console
+        # may flash briefly, but the settings still get applied.
+        $wscript = Join-Path $env:SystemRoot "System32\wscript.exe"
+        Start-Sleep -Milliseconds 150
+        if ((Test-Path -LiteralPath $vbsFile) -and (Test-Path -LiteralPath $wscript)) {
+            $started = Start-InteractiveUserTask -TaskName $taskName -Execute $wscript -Argument "//B //NoLogo `"$vbsFile`""
+        } else {
+            Write-Host "Note: the hidden-window helper (.vbs) was blocked on this PC; using PowerShell directly."
+            $started = Start-InteractiveUserTask -TaskName $taskName -Execute "powershell.exe" `
+                -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptFile`""
+        }
+        if (-not $started) {
+            Write-Host "ERROR: Could not start the de-elevated user-context task."
+            return $null
+        }
 
         $startTime = Get-Date
         $deadline  = $startTime.AddSeconds($TimeoutSeconds)
@@ -408,7 +482,7 @@ objShell.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass 
     } finally {
         # Always torn down immediately -- no task, script, or process is
         # left behind once this returns.
-        $null = schtasks /Delete /TN $taskName /F 2>&1
+        Remove-InteractiveUserTask -TaskName $taskName
         Remove-Item $scriptFile, $vbsFile, $outFile, $doneFile -Force -ErrorAction SilentlyContinue
     }
 }
@@ -1216,13 +1290,14 @@ function Invoke-WingetAction {
         param([string[]]$WingetArgs)
 
         $taskName = "AutoConfigTool_Winget_$([System.IO.Path]::GetRandomFileName() -replace '\.','')"
-        $outFile  = "$env:TEMP\winget_asuser_$([System.IO.Path]::GetRandomFileName()).txt"
+        $workDir  = Get-UserTaskDir
+        $outFile  = "$workDir\winget_asuser_$([System.IO.Path]::GetRandomFileName()).txt"
         $exitFile = "$outFile.exit"
         $cmdArgs  = $WingetArgs -join ' '
 
         # Batch wrapper: run winget, write exit code to file so we can read it back
         $script = "@echo off`r`n`"$wg`" $cmdArgs > `"$outFile`" 2>&1`r`necho %ERRORLEVEL% > `"$exitFile`"`r`n"
-        $batFile = "$env:TEMP\$taskName.bat"
+        $batFile = "$workDir\$taskName.bat"
         [System.IO.File]::WriteAllText($batFile, $script, [System.Text.Encoding]::ASCII)
 
         Emit "Installer requires user context - retrying de-elevated via Task Scheduler..." ([System.Drawing.Color]::Gold)
@@ -1230,8 +1305,10 @@ function Invoke-WingetAction {
 
         try {
             # Register a one-shot task that runs as the interactive user (no elevation)
-            $null = schtasks /Create /TN $taskName /TR "`"$batFile`"" /SC ONCE /ST 00:00 /RL LIMITED /F 2>&1
-            $null = schtasks /Run /TN $taskName 2>&1
+            if (-not (Start-InteractiveUserTask -TaskName $taskName -Execute "cmd.exe" -Argument "/c `"`"$batFile`"`"")) {
+                Emit "ERROR: Could not start the de-elevated installer task." ([System.Drawing.Color]::Salmon)
+                return -1
+            }
 
             # Poll until the exit code file appears (winget done) - max 10 minutes
             $deadline = (Get-Date).AddMinutes(10)
@@ -1256,7 +1333,7 @@ function Invoke-WingetAction {
             return $exitCode
 
         } finally {
-            $null = schtasks /Delete /TN $taskName /F 2>&1
+            Remove-InteractiveUserTask -TaskName $taskName
             Remove-Item $batFile  -Force -ErrorAction SilentlyContinue
             Remove-Item $outFile  -Force -ErrorAction SilentlyContinue
             Remove-Item $exitFile -Force -ErrorAction SilentlyContinue
