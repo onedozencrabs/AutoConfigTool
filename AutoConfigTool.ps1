@@ -2798,7 +2798,8 @@ function Remove-LegacyPolicyValues {
 #   MSI          -> msiexec /x {GUID} /qn /norestart
 #   Inno Setup   -> unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 #   other        -> QuietUninstallString if listed, else UninstallString plus
-#                   the target's SilentArgs, else the plain UninstallString
+#                   the target's SilentArgs (a string, or a table of
+#                   uninstaller-path regex -> args), else the plain UninstallString
 #                   (the app's own uninstall window opens)
 #   Store app    -> Remove-AppxPackage -AllUsers
 #   Capability   -> Remove-WindowsCapability
@@ -2900,7 +2901,10 @@ $Script:RemoveTargets = @(
        Folders=@('%LOCALAPPDATA%\Shift') }
     @{ Id="nortonbrowser"; Group="Browsers"; Name="Norton Browser"
        FileRx='(?i)Norton ?(Secure ?|Private ?)?Browser'
-       Rx='(?i)^Norton (Secure |Private )?Browser'; SvcRx='(?i)^Norton ?(Secure ?|Private ?)?Browser'; ProcRx='(?i)^Norton(Secure|Private)?Browser'; SilentArgs="--force-uninstall"
+       Rx='(?i)^Norton (Secure |Private )?Browser'; SvcRx='(?i)^Norton ?(Secure ?|Private ?)?Browser'; ProcRx='(?i)^Norton(Secure|Private)?Browser'
+       # Newer builds register NortonBrowserUninstall.exe, which rejects
+       # Chromium switches and takes /S; older per-user builds use setup.exe.
+       SilentArgs=[ordered]@{ '(?i)\\NortonBrowserUninstall\.exe$'='/S'; '(?i)\\setup\.exe$'='--uninstall --force-uninstall' }
        Folders=@('%ProgramFiles%\Norton\Browser', '%ProgramFiles(x86)%\Norton\Browser', '%ProgramFiles%\Gen Digital\Browser', '%LOCALAPPDATA%\Norton\Browser') }
     # ── Other ─────────────────────────────────────────────────────────────────
     @{ Id="mcafeewebadvisor"; Group="Other"; Name="McAfee WebAdvisor"
@@ -3070,11 +3074,11 @@ function Get-AppUninstallCommand($App, [bool]$Silent) {
         if ($Silent) { return @{ File = $msiexec; Args = "/x $($App.ProductCode) /qn /norestart"; Silent = $true } }
         return @{ File = $msiexec; Args = "/x $($App.ProductCode)"; Silent = $false }
     }
-    $cmd = $App.UninstallString; $isSilent = $false; $extra = ""
+    $cmd = $App.UninstallString; $isSilent = $false; $extra = ""; $useArgs = $false
     if ($Silent) {
         if ($App.IsInno -and $App.UninstallString) { $extra = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"; $isSilent = $true }
         elseif ($App.QuietUninstallString) { $cmd = $App.QuietUninstallString; $isSilent = $true }
-        elseif ($App.SilentArgs) { $extra = $App.SilentArgs; $isSilent = $true }
+        elseif ($App.SilentArgs) { $useArgs = $true }
     }
     if (-not $cmd) { $cmd = $App.QuietUninstallString; $isSilent = $true }
     $cmd = "$cmd".Trim()
@@ -3083,6 +3087,20 @@ function Get-AppUninstallCommand($App, [bool]$Silent) {
     elseif ($cmd -match '^(\S+)\s*(.*)$')         { $file = $Matches[1]; $argStr = $Matches[2] }
     else { return $null }
     $file = [Environment]::ExpandEnvironmentVariables($file)
+    if ($useArgs) {
+        # SilentArgs is a string, or a table of uninstaller-path regex -> args
+        # for apps whose uninstaller changed between versions. When no entry
+        # matches, the plain UninstallString runs (its own window opens).
+        if ($App.SilentArgs -is [System.Collections.IDictionary]) {
+            foreach ($k in $App.SilentArgs.Keys) {
+                if ($file -match $k) { $extra = $App.SilentArgs[$k]; $isSilent = $true; break }
+            }
+        } else { $extra = $App.SilentArgs; $isSilent = $true }
+        # Don't repeat a switch the UninstallString already has
+        if ($extra) {
+            $extra = (@($extra -split '\s+' | Where-Object { $_ -and ($argStr -split '\s+') -notcontains $_ }) -join ' ')
+        }
+    }
     return @{ File = $file; Args = "$argStr $extra".Trim(); Silent = $isSilent }
 }
 
