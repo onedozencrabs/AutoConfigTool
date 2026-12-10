@@ -2910,6 +2910,7 @@ $Script:RemoveTargets = @(
     @{ Id="mcafeewebadvisor"; Group="Other"; Name="McAfee WebAdvisor"
        FileRx='(?i)WebAdvisor|McAfee Web ?(Boost|Control)'
        Rx='(?i)^McAfee Web ?(Advisor|Boost|Control)'; SvcRx='(?i)^McAfee ?WebAdvisor'
+       SilentArgs=[ordered]@{ '(?i)\\WebAdvisor\\Uninstaller\.exe$'='/s' }
        Folders=@('%ProgramFiles%\McAfee\WebAdvisor', '%ProgramFiles(x86)%\McAfee\WebAdvisor') }
     @{ Id="mcafeesecuresearch"; Group="Other"; Name="McAfee Secure Search"
        FileRx='(?i)McAfee (Secure|Safe) ?Search|SecureSearch'
