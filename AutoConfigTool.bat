@@ -18,7 +18,7 @@ if /i not "%~dp0"=="%ACT_DIR%\" (
         exit /b 1
     )
     copy /y "%~dp0AutoConfigTool.bat" "%ACT_DIR%\AutoConfigTool.bat" >nul
-    rem Bring along task defaults (AutoConfigTool.ini) kept next to the .bat
+    rem Bring along the task defaults file AutoConfigTool.ini kept next to the .bat
     if exist "%~dp0AutoConfigTool.ini" copy /y "%~dp0AutoConfigTool.ini" "%ACT_DIR%\AutoConfigTool.ini" >nul
 )
 
