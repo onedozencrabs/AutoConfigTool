@@ -3,7 +3,9 @@
 #
 # HOW TO ADD A TASK:
 #   1. Add Scan_{id}, Apply_{id}, and Revert_{id} functions below.
-#   2. Add an entry to Get-TaskList.
+#   2. Add an entry to Get-TaskList (optional=$true leaves it out of
+#      "Check Recommended"). AutoConfigTool.ini next to the script can make
+#      any task recommended, optional or disabled; see TASK DEFAULTS CONFIG FILE.
 #
 # NO POLICY KEYS (rule kept since the bug fix below):
 #   Tasks must change settings the same way the user could in Settings or
@@ -53,6 +55,11 @@
 #   winget's de-elevated fallback below). See Get-RegValue / Set-RegValue /
 #   Remove-RegValue.
 #
+# COMMAND LINE:
+#   With switches (AutoConfigTool.ps1 /Install:All, /AllTabs, /? for help)
+#   the tool runs the picked tabs without opening the window, printing to the
+#   console and the log. See the COMMAND LINE (SILENT) MODE section.
+#
 # UPDATES:
 #   On launch (and from the Check for Updates button) the tool compares itself
 #   with AutoConfigTool.ps1 on the main branch of the public GitHub repo and
@@ -76,6 +83,8 @@ if (-not $Script:IsElevated) {
     if (-not $scriptPath) { $scriptPath = $MyInvocation.MyCommand.Definition }
 
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"")
+    # Command line mode: keep the new window open so its output can be read
+    if ($args -and $args.Count -gt 0) { $argList = @("-NoExit") + $argList }
     if ($args -and $args.Count -gt 0) { $argList += $args }
 
     $psi = @{
@@ -4085,6 +4094,124 @@ function Write-Log {
 }
 
 # =============================================================================
+# TASK DEFAULTS CONFIG FILE  (AutoConfigTool.ini next to this script)
+# =============================================================================
+# Every task is one of:
+#   recommended  ticked by "Check Recommended" (Remove tab: ticked when found)
+#   optional     left unticked by "Check Recommended"; name ends "(Optional)"
+#   disabled     hidden: no card, never scanned or applied
+# The built-in defaults are the ones in Get-TaskList (optional=$true means
+# optional, otherwise recommended). If AutoConfigTool.ini exists next to this
+# script, each task it lists uses the state given there instead; tasks it
+# doesn't list keep their built-in default. Lines look like
+#   install_zoom = optional
+# AutoConfigTool.sample.ini is written next to the script with every task at
+# its built-in default (rewritten whenever the task list changes), so copy it
+# to AutoConfigTool.ini and edit that. Both files are per-computer: they are
+# not in the repo and self-update leaves them alone.
+$Script:TaskConfigFile   = Join-Path $ScriptDir "AutoConfigTool.ini"
+$Script:TaskConfigSample = Join-Path $ScriptDir "AutoConfigTool.sample.ini"
+$Script:TaskConfigLevels = @("recommended", "optional", "disabled")
+$Script:TaskConfigNotes  = [System.Collections.Generic.List[string]]::new()   # problems, shown at startup
+$Script:TaskConfigInfo   = ""                                                 # summary line, shown at startup
+
+function Get-TaskDefaultLevel($Task) {
+    if ($Task.PSObject.Properties["optional"] -and $Task.optional) { return "optional" }
+    return "recommended"
+}
+
+# Writes AutoConfigTool.sample.ini listing every task at its built-in default,
+# grouped by tab. Skipped when the file already has exactly this content.
+function Write-TaskConfigSample($TaskList) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("; AutoConfigTool task defaults -- SAMPLE (rewritten by the tool, do not edit)")
+    $lines.Add(";")
+    $lines.Add("; To change which tasks are recommended, copy this file to AutoConfigTool.ini")
+    $lines.Add("; in the same folder and edit that copy. Each line is:")
+    $lines.Add(";     task_id = recommended | optional | disabled")
+    $lines.Add(";   recommended  ticked by Check Recommended (Remove tab: ticked when found)")
+    $lines.Add(";   optional     left unticked by Check Recommended")
+    $lines.Add(";   disabled     hidden from the tool (not scanned or applied)")
+    $lines.Add("; Tasks left out of AutoConfigTool.ini keep their built-in default, shown below.")
+    $lines.Add("; Text after ; or # is a comment.")
+    $tabs = @(@("config", "Configure"), @("optimize", "Optimize"), @("install", "Install"), @("remove", "Remove"))
+    foreach ($tab in $tabs) {
+        $inTab = @($TaskList | Where-Object { (Get-TaskTab $_) -eq $tab[0] })
+        if (-not $inTab.Count) { continue }
+        $lines.Add("")
+        $lines.Add("[$($tab[1])]")
+        $width = ($inTab | ForEach-Object { $_.id.Length } | Measure-Object -Maximum).Maximum
+        foreach ($t in $inTab) {
+            $label = $t.name -replace ' \(Optional\)$', ''
+            $lines.Add(("{0} = {1,-11} ; {2}" -f $t.id.PadRight($width), (Get-TaskDefaultLevel $t), $label))
+        }
+    }
+    $text = ($lines -join "`r`n") + "`r`n"
+    if (Test-Path -LiteralPath $Script:TaskConfigSample) {
+        $old = [System.IO.File]::ReadAllText($Script:TaskConfigSample)
+        if ($old -eq $text) { return }
+    }
+    [System.IO.File]::WriteAllText($Script:TaskConfigSample, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Reads AutoConfigTool.ini into id -> level. Bad lines are noted and skipped.
+function Read-TaskConfig {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Script:TaskConfigFile)) { return $map }
+    try { $raw = @(Get-Content -LiteralPath $Script:TaskConfigFile -ErrorAction Stop) }
+    catch { $Script:TaskConfigNotes.Add("Couldn't read AutoConfigTool.ini: $($_.Exception.Message)"); return $map }
+    $n = 0
+    foreach ($line in $raw) {
+        $n++
+        $l = ($line -replace '[;#].*$', '').Trim()
+        if (-not $l -or $l -match '^\[.*\]$') { continue }
+        if ($l -notmatch '^([^=]+)=(.*)$') { $Script:TaskConfigNotes.Add("Line ${n}: not 'task_id = state', ignored: $($line.Trim())"); continue }
+        $id = $Matches[1].Trim().ToLower()
+        $lv = $Matches[2].Trim().ToLower()
+        if ($lv -notin $Script:TaskConfigLevels) {
+            $Script:TaskConfigNotes.Add("Line ${n}: '$($Matches[2].Trim())' for $id isn't recommended, optional or disabled, ignored")
+            continue
+        }
+        $map[$id] = $lv
+    }
+    return $map
+}
+
+# Get-TaskList with AutoConfigTool.ini applied: disabled tasks are dropped and
+# each task's optional flag and "(Optional)" name suffix follow its state.
+function Get-ConfiguredTaskList {
+    $all = @(Get-TaskList)
+    try { Write-TaskConfigSample $all } catch { Write-Log "Couldn't write AutoConfigTool.sample.ini: $($_.Exception.Message)" "WARN" }
+    $cfg = Read-TaskConfig
+    $known = @{}
+    foreach ($t in $all) { $known[$t.id] = $true }
+    foreach ($k in $cfg.Keys) {
+        if (-not $known[$k]) { $Script:TaskConfigNotes.Add("Unknown task id '$k' ignored (see AutoConfigTool.sample.ini for the list)") }
+    }
+    $changed = 0; $hidden = 0
+    $result = foreach ($t in $all) {
+        $def = Get-TaskDefaultLevel $t
+        $lv  = if ($cfg.ContainsKey($t.id)) { $cfg[$t.id] } else { $def }
+        if ($lv -ne $def) { $changed++ }
+        if ($lv -eq "disabled") { $hidden++; continue }
+        if ($lv -ne $def) {
+            $opt  = ($lv -eq "optional")
+            $base = $t.name -replace ' \(Optional\)$', ''
+            $t | Add-Member -NotePropertyName optional -NotePropertyValue $opt -Force
+            $t.name = if ($opt) { "$base (Optional)" } else { $base }
+            if (-not $opt) { $t.description = $t.description -replace ' \(off by default\)$', '' }
+        }
+        $t
+    }
+    if (Test-Path -LiteralPath $Script:TaskConfigFile) {
+        $Script:TaskConfigInfo = "Task defaults from AutoConfigTool.ini: $changed changed from built-in ($hidden disabled)."
+        Write-Log $Script:TaskConfigInfo
+    }
+    foreach ($note in $Script:TaskConfigNotes) { Write-Log "AutoConfigTool.ini: $note" "WARN" }
+    return @($result)
+}
+
+# =============================================================================
 # SELF-UPDATE  (from the main branch of the public GitHub repo)
 # =============================================================================
 # Lists every file at the root of the main branch and compares each with the
@@ -4548,8 +4675,299 @@ function Sync-GroupCheckboxFromItems {
 # =============================================================================
 # LOAD DATA
 # =============================================================================
-$Tasks = Get-TaskList
+$Tasks = Get-ConfiguredTaskList   # Get-TaskList with AutoConfigTool.ini applied
 $State = Load-State
+
+# =============================================================================
+# COMMAND LINE (SILENT) MODE
+# =============================================================================
+# Runs tasks without opening the window, for example:
+#   AutoConfigTool.ps1 /Configure /Install:All
+#   AutoConfigTool.ps1 --alltabs recommended
+# Switches can start with /, - or --; a mode can follow after :, = or a space.
+#   /Configure /Optimize /Install /Remove   run that tab
+#   /AllTabs                                run all four tabs
+#   :Recommended (default) or :All          which items on the tab to run
+#   /ScanOnly                               only report each item's state
+#   /Help or /?                             show this help
+# Recommended follows AutoConfigTool.ini (see TASK DEFAULTS CONFIG FILE);
+# disabled items are never run. Only Apply is run: nothing is reverted or
+# uninstalled, except that the Remove tab uninstalls the apps it finds
+# (recommended: installed apps that aren't optional; all: every app found,
+# and deletes the leftover traces of apps no longer installed). There are no
+# prompts: the switches are the confirmation. Output goes to the console and
+# to autoconfigtool.log. Exit code: 0 done, 1 something failed, 2 bad switch.
+$Script:CliTabNames = [ordered]@{ configure = "config"; config = "config"; optimize = "optimize"; install = "install"; remove = "remove" }
+$Script:CliTabTitles = @{ config = "Configure"; optimize = "Optimize"; install = "Install"; remove = "Remove" }
+
+# Turns the script's arguments into @{ Tabs = [ordered]tab->mode; ScanOnly; Help; Errors }.
+# Returns $null when there are no arguments (normal window mode).
+function ConvertFrom-CliArgs([object[]]$ArgList) {
+    if (-not $ArgList -or $ArgList.Count -eq 0) { return $null }
+    $r = [PSCustomObject]@{ Tabs = [ordered]@{}; ScanOnly = $false; Help = $false; Errors = [System.Collections.Generic.List[string]]::new() }
+    $modes = @("recommended", "all")
+    $i = 0
+    while ($i -lt $ArgList.Count) {
+        $a = "$($ArgList[$i])".Trim(); $i++
+        if (-not $a) { continue }
+        if ($a -notmatch '^(--?|/)([A-Za-z?]+)(?:[:=](.*))?$') { $r.Errors.Add("Not a switch: $a"); continue }
+        $name = $Matches[2].ToLower()
+        $mode = if ($Matches[3]) { $Matches[3].Trim().ToLower() } else { $null }
+        # A mode can also be the next argument (e.g. --install all)
+        if (-not $mode -and $i -lt $ArgList.Count -and "$($ArgList[$i])".ToLower() -in $modes) { $mode = "$($ArgList[$i])".ToLower(); $i++ }
+        if ($mode -eq "rec") { $mode = "recommended" }
+        switch -Regex ($name) {
+            '^(help|h|\?)$' { $r.Help = $true; continue }
+            '^(scanonly|scan)$' { $r.ScanOnly = $true; continue }
+            '^(alltabs|everything)$' {
+                if ($mode -and $mode -notin $modes) { $r.Errors.Add("/$($Matches[0]): '$mode' isn't Recommended or All"); break }
+                foreach ($k in @("config", "optimize", "install", "remove")) { $r.Tabs[$k] = if ($mode) { $mode } else { "recommended" } }
+                continue
+            }
+            default {
+                if (-not $Script:CliTabNames.Contains($name)) { $r.Errors.Add("Unknown switch: $a"); break }
+                if ($mode -and $mode -notin $modes) { $r.Errors.Add("${a}: '$mode' isn't Recommended or All"); break }
+                $r.Tabs[$Script:CliTabNames[$name]] = if ($mode) { $mode } else { "recommended" }
+            }
+        }
+    }
+    return $r
+}
+
+function Show-CliHelp {
+    Write-Host @"
+AutoConfigTool command line (runs without opening the window)
+
+  AutoConfigTool.ps1 [/Configure[:mode]] [/Optimize[:mode]] [/Install[:mode]] [/Remove[:mode]]
+  AutoConfigTool.ps1 /AllTabs[:mode]
+  AutoConfigTool.ps1 /ScanOnly /AllTabs
+
+  mode is Recommended (the default) or All. Switches can start with /, - or --
+  and the mode can follow after :, = or a space (e.g. --install all).
+
+  Recommended  items marked recommended (AutoConfigTool.ini can change which)
+  All          every item on the tab that isn't disabled
+  /ScanOnly    report each item's state and change nothing
+  /Remove      uninstalls the apps found; /Remove:All also uninstalls optional
+               apps and deletes leftover traces (logs) of removed ones
+
+Items already in place are skipped; nothing is reverted or uninstalled
+otherwise. Output also goes to autoconfigtool.log. Exit code 0 = done,
+1 = something failed, 2 = bad switch.
+"@
+}
+
+# Console output. Functions shared with the window write to $txtOutput, so in
+# this mode it is a RichTextBox that is never shown; new text in it is copied
+# to the console (and the log) after each step.
+$Script:CliPrinted = 0
+$Script:CliPartial = ""
+function Write-CliLine([string]$Text, [string]$Color = "") {
+    if (-not $Color) { $Color = if ($Text -match '^\s*ERROR') { "Red" } elseif ($Text -match '^\s*WARN') { "Yellow" } else { "Gray" } }
+    Write-Host $Text -ForegroundColor $Color
+    if ($Text.Trim()) { Write-Log "Console: $Text" }
+}
+function Sync-CliOutput([switch]$Final) {
+    if (-not $txtOutput) { return }
+    $t = $txtOutput.Text
+    if ($t.Length -gt $Script:CliPrinted) {
+        $buf = $Script:CliPartial + $t.Substring($Script:CliPrinted)
+        $Script:CliPrinted = $t.Length
+        $parts = $buf -split "\r?\n"
+        for ($k = 0; $k -lt $parts.Count - 1; $k++) { Write-CliLine $parts[$k] }
+        $Script:CliPartial = $parts[-1]
+    }
+    if ($Final -and $Script:CliPartial) { Write-CliLine $Script:CliPartial; $Script:CliPartial = "" }
+    if (-not $Script:CliPartial -and $Script:CliPrinted -gt 0) { $Script:CliPrinted = 0; $txtOutput.Clear() }
+}
+
+# Scans the given tasks the same way the window does (HKCU reads batched into
+# one de-elevated process). Fills $ScanResults and returns nothing.
+function Invoke-CliScan($TaskSet) {
+    if (@($TaskSet | Where-Object { (Get-TaskTab $_) -eq "remove" }).Count) { Clear-RemoveCaches }
+    $directHkcu = Test-HkcuDirectRead
+    $hkcu = [System.Collections.Generic.List[PSCustomObject]]::new()
+    foreach ($task in $TaskSet) {
+        if ($task.PSObject.Properties["noScan"] -and $task.noScan) { $ScanResults[$task.id] = "not-applied"; continue }
+        if ($task.PSObject.Properties["hasHkcu"] -and $task.hasHkcu -and -not $directHkcu) { $hkcu.Add($task); continue }
+        $ScanResults[$task.id] = Invoke-Scan -TaskId $task.id
+    }
+    if ($hkcu.Count) {
+        Start-HkcuBatch
+        foreach ($task in $hkcu) { $null = Invoke-Scan -TaskId $task.id }
+        Stop-HkcuBatch -OutputBox $txtOutput -ProgressVerb "Reading"
+        foreach ($task in $hkcu) { $ScanResults[$task.id] = Invoke-Scan -TaskId $task.id }
+        Reset-HkcuBatch
+    }
+    Sync-CliOutput
+    $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    foreach ($task in $TaskSet) { Update-State $State $task.id @{ ScanResult = $ScanResults[$task.id]; LastScan = $stamp } }
+}
+
+function Get-CliStateText($Task) {
+    $r = $ScanResults[$Task.id]
+    if ((Get-TaskTab $Task) -eq "remove") {
+        switch ($Script:RemoveState[($Task.id -replace '^remove_', '')]) {
+            "installed" { return "installed" }
+            "traces"    { return "not installed, traces left" }
+            "clean"     { return "not on this PC" }
+        }
+    }
+    switch ($r) { "applied" { "active" } "not-applied" { "not active" } "error" { "scan error" } default { "$r" } }
+}
+
+function Invoke-CliRun($Opts) {
+    Write-Log "Command line: $($Script:CliRawArgs -join ' ')"
+    $osLabel = "Windows $($Script:OsInfo.Major) (build $($Script:OsBuild))"
+    Write-CliLine "AutoConfigTool command line run on $env:COMPUTERNAME ($osLabel)" "Cyan"
+    if ($Script:TaskConfigInfo) { Write-CliLine $Script:TaskConfigInfo }
+    foreach ($note in $Script:TaskConfigNotes) { Write-CliLine "WARNING: AutoConfigTool.ini: $note" "Yellow" }
+
+    $legacy = @(Remove-LegacyPolicyValues)
+    if ($legacy.Count) {
+        Write-CliLine "Removed $($legacy.Count) policy setting(s) left by an older version of this tool:" "Yellow"
+        foreach ($l in $legacy) { Write-CliLine "  - $l" }
+    }
+
+    # Pick the tasks: tab order, then each tab's mode
+    $picked = [System.Collections.Generic.List[PSCustomObject]]::new()
+    foreach ($tab in @("config", "optimize", "install", "remove")) {
+        if (-not $Opts.Tabs.Contains($tab)) { continue }
+        foreach ($task in $Tasks) {
+            if ((Get-TaskTab $task) -ne $tab) { continue }
+            if ($task.PSObject.Properties["win11Only"] -and $task.win11Only -and -not $Script:Is_Win11) { continue }
+            if ($Opts.Tabs[$tab] -eq "recommended" -and (Test-CliTaskOptional $task)) { continue }
+            $picked.Add($task)
+        }
+    }
+    $desc = ($Opts.Tabs.Keys | ForEach-Object { "$($Script:CliTabTitles[$_]) ($($Opts.Tabs[$_]))" }) -join ", "
+    Write-CliLine "Tabs: $desc. $($picked.Count) item(s) picked." "Cyan"
+    if (-not $picked.Count) { return 0 }
+
+    Write-CliLine ""
+    Write-CliLine "Scanning..." "Cyan"
+    Invoke-CliScan $picked
+    $toApply = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $failCount = 0
+    foreach ($task in $picked) {
+        $tab = Get-TaskTab $task
+        $r   = $ScanResults[$task.id]
+        $st  = Get-CliStateText $task
+        $act = $false
+        if ($r -eq "error") { $failCount++ }
+        elseif ($tab -eq "remove") {
+            $rs  = $Script:RemoveState[($task.id -replace '^remove_', '')]
+            $act = ($rs -eq "installed") -or ($rs -eq "traces" -and $Opts.Tabs["remove"] -eq "all")
+        }
+        elseif ($task.PSObject.Properties["noScan"] -and $task.noScan) { $act = $true; $st = "runs each time" }
+        else { $act = ($r -ne "applied") }
+        $line = "  [{0}] {1}: {2}{3}" -f $Script:CliTabTitles[$tab], $task.name, $st, $(if ($act -and -not $Opts.ScanOnly) { "  -> will apply" } else { "" })
+        Write-CliLine $line $(if ($r -eq "error") { "Red" } elseif ($act) { "Yellow" } else { "Green" })
+        if ($act) { $toApply.Add($task) }
+    }
+    if ($Opts.ScanOnly) {
+        Save-State $State
+        Write-CliLine ""
+        Write-CliLine "Scan only: $($toApply.Count) item(s) would be applied, nothing changed." "Cyan"
+        return $(if ($failCount) { 1 } else { 0 })
+    }
+    if (-not $toApply.Count) {
+        Save-State $State
+        Write-CliLine ""
+        Write-CliLine "Nothing to do: every picked item is already in place." "Green"
+        return $(if ($failCount) { 1 } else { 0 })
+    }
+
+    # Apply, with HKCU writes queued and flushed in one de-elevated process
+    # like the window's Apply Changes does.
+    Start-HkcuWriteDefer
+    $provisional = @{}
+    $okCount = 0
+    $n = 0
+    foreach ($task in $toApply) {
+        $n++
+        Write-CliLine ""
+        Write-CliLine "-- Applying $n of $($toApply.Count): $($task.name) --" "Cyan"
+        Write-Log "Applying: $($task.id)"
+        $result = "error"
+        $fn = "Apply_$($task.id)"
+        if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) {
+            Write-CliLine "ERROR: No Apply_ function found for: $($task.id)"
+        } else {
+            try {
+                $Script:HkcuCurrentTaskId = $task.id
+                $captured = & $fn *>&1
+                $result = "success"
+                foreach ($line in $captured) {
+                    Sync-CliOutput
+                    $s = "$line"
+                    if ($s -in "success", "error") { $result = $s; continue }
+                    Write-CliLine $s
+                }
+            } catch {
+                Write-CliLine "ERROR: $($_.Exception.Message)"
+                $result = "error"
+            }
+            $Script:HkcuCurrentTaskId = $null
+        }
+        Sync-CliOutput
+        Write-Log "Apply [$($task.id)]: $result"
+        if ($result -eq "success") {
+            Update-State $State $task.id @{ LastChanged = (Get-Date -Format "yyyy-MM-dd HH:mm:ss"); LastAction = "applied" }
+            $provisional[$task.id] = $task.name
+            $okCount++
+        } else { $failCount++ }
+    }
+    Stop-HkcuBatch -OutputBox $txtOutput -ProgressVerb "Applying"
+    Sync-CliOutput
+    foreach ($tid in @(Get-HkcuFailedTaskIds)) {
+        if (-not $tid -or -not $provisional.ContainsKey($tid)) { continue }
+        Write-CliLine "ERROR: $($provisional[$tid]) reported success but one or more registry changes failed (see the log)."
+        Update-State $State $tid @{ LastAction = "error" }
+        $okCount--; $failCount++
+    }
+    Reset-HkcuBatch
+    Save-State $State
+
+    Write-CliLine ""
+    Write-CliLine "Verifying..." "Cyan"
+    Invoke-CliScan $toApply
+    foreach ($task in $toApply) {
+        $r = $ScanResults[$task.id]
+        $noScan = $task.PSObject.Properties["noScan"] -and $task.noScan
+        $done = if ((Get-TaskTab $task) -eq "remove") { $r -eq "not-applied" } else { $noScan -or $r -eq "applied" }
+        Write-CliLine ("  {0}: {1}" -f $task.name, $(if ($noScan) { "ran" } else { Get-CliStateText $task })) $(if ($done) { "Green" } else { "Yellow" })
+    }
+    Save-State $State
+    $summary = "Done: $okCount change(s) made"
+    if ($failCount) { $summary += ", $failCount failed" }
+    Write-CliLine ""
+    Write-CliLine $summary $(if ($failCount) { "Yellow" } else { "Green" })
+    return $(if ($failCount) { 1 } else { 0 })
+}
+
+function Test-CliTaskOptional($Task) { return [bool]($Task.PSObject.Properties["optional"] -and $Task.optional) }
+
+$Script:CliRawArgs = @($args)
+$Script:CliOpts = ConvertFrom-CliArgs $Script:CliRawArgs
+if ($Script:CliOpts) {
+    $code = 0
+    if ($Script:CliOpts.Errors.Count) {
+        foreach ($e in $Script:CliOpts.Errors) { Write-Host "ERROR: $e" -ForegroundColor Red }
+        Write-Host ""
+        Show-CliHelp
+        $code = 2
+    } elseif ($Script:CliOpts.Help -or $Script:CliOpts.Tabs.Count -eq 0) {
+        Show-CliHelp
+        $code = $(if ($Script:CliOpts.Help) { 0 } else { 2 })
+    } else {
+        $txtOutput = New-Object System.Windows.Forms.RichTextBox   # never shown; see Sync-CliOutput
+        try { $code = [int](@(Invoke-CliRun $Script:CliOpts)[-1]) }   # last value is the exit code
+        catch { Write-CliLine "ERROR: $($_.Exception.Message)"; Write-Log "Command line run threw: $($_.Exception.Message)" "ERROR"; $code = 1 }
+        Sync-CliOutput -Final
+    }
+    exit $code
+}
 
 # =============================================================================
 # MAIN FORM
@@ -5702,6 +6120,14 @@ $Form.Add_Shown({
     if (-not $Script:Is_Win11) {
         $txtOutput.SelectionColor = $clrUnknown
         $txtOutput.AppendText("Windows 10 detected -- Windows 11-only tasks are disabled.`r`n")
+    }
+    if ($Script:TaskConfigInfo) {
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("$($Script:TaskConfigInfo)`r`n")
+    }
+    foreach ($note in $Script:TaskConfigNotes) {
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("AutoConfigTool.ini: $note`r`n")
     }
     $txtOutput.AppendText("`r`n")
 
