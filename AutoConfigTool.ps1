@@ -3,7 +3,9 @@
 #
 # HOW TO ADD A TASK:
 #   1. Add Scan_{id}, Apply_{id}, and Revert_{id} functions below.
-#   2. Add an entry to Get-TaskList.
+#   2. Add an entry to Get-TaskList (optional=$true leaves it out of
+#      "Check Recommended"). AutoConfigTool.ini next to the script can make
+#      any task recommended, optional or disabled; see TASK DEFAULTS CONFIG FILE.
 #
 # NO POLICY KEYS (rule kept since the bug fix below):
 #   Tasks must change settings the same way the user could in Settings or
@@ -4085,6 +4087,124 @@ function Write-Log {
 }
 
 # =============================================================================
+# TASK DEFAULTS CONFIG FILE  (AutoConfigTool.ini next to this script)
+# =============================================================================
+# Every task is one of:
+#   recommended  ticked by "Check Recommended" (Remove tab: ticked when found)
+#   optional     left unticked by "Check Recommended"; name ends "(Optional)"
+#   disabled     hidden: no card, never scanned or applied
+# The built-in defaults are the ones in Get-TaskList (optional=$true means
+# optional, otherwise recommended). If AutoConfigTool.ini exists next to this
+# script, each task it lists uses the state given there instead; tasks it
+# doesn't list keep their built-in default. Lines look like
+#   install_zoom = optional
+# AutoConfigTool.sample.ini is written next to the script with every task at
+# its built-in default (rewritten whenever the task list changes), so copy it
+# to AutoConfigTool.ini and edit that. Both files are per-computer: they are
+# not in the repo and self-update leaves them alone.
+$Script:TaskConfigFile   = Join-Path $ScriptDir "AutoConfigTool.ini"
+$Script:TaskConfigSample = Join-Path $ScriptDir "AutoConfigTool.sample.ini"
+$Script:TaskConfigLevels = @("recommended", "optional", "disabled")
+$Script:TaskConfigNotes  = [System.Collections.Generic.List[string]]::new()   # problems, shown at startup
+$Script:TaskConfigInfo   = ""                                                 # summary line, shown at startup
+
+function Get-TaskDefaultLevel($Task) {
+    if ($Task.PSObject.Properties["optional"] -and $Task.optional) { return "optional" }
+    return "recommended"
+}
+
+# Writes AutoConfigTool.sample.ini listing every task at its built-in default,
+# grouped by tab. Skipped when the file already has exactly this content.
+function Write-TaskConfigSample($TaskList) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("; AutoConfigTool task defaults -- SAMPLE (rewritten by the tool, do not edit)")
+    $lines.Add(";")
+    $lines.Add("; To change which tasks are recommended, copy this file to AutoConfigTool.ini")
+    $lines.Add("; in the same folder and edit that copy. Each line is:")
+    $lines.Add(";     task_id = recommended | optional | disabled")
+    $lines.Add(";   recommended  ticked by Check Recommended (Remove tab: ticked when found)")
+    $lines.Add(";   optional     left unticked by Check Recommended")
+    $lines.Add(";   disabled     hidden from the tool (not scanned or applied)")
+    $lines.Add("; Tasks left out of AutoConfigTool.ini keep their built-in default, shown below.")
+    $lines.Add("; Text after ; or # is a comment.")
+    $tabs = @(@("config", "Configure"), @("optimize", "Optimize"), @("install", "Install"), @("remove", "Remove"))
+    foreach ($tab in $tabs) {
+        $inTab = @($TaskList | Where-Object { (Get-TaskTab $_) -eq $tab[0] })
+        if (-not $inTab.Count) { continue }
+        $lines.Add("")
+        $lines.Add("[$($tab[1])]")
+        $width = ($inTab | ForEach-Object { $_.id.Length } | Measure-Object -Maximum).Maximum
+        foreach ($t in $inTab) {
+            $label = $t.name -replace ' \(Optional\)$', ''
+            $lines.Add(("{0} = {1,-11} ; {2}" -f $t.id.PadRight($width), (Get-TaskDefaultLevel $t), $label))
+        }
+    }
+    $text = ($lines -join "`r`n") + "`r`n"
+    if (Test-Path -LiteralPath $Script:TaskConfigSample) {
+        $old = [System.IO.File]::ReadAllText($Script:TaskConfigSample)
+        if ($old -eq $text) { return }
+    }
+    [System.IO.File]::WriteAllText($Script:TaskConfigSample, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Reads AutoConfigTool.ini into id -> level. Bad lines are noted and skipped.
+function Read-TaskConfig {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Script:TaskConfigFile)) { return $map }
+    try { $raw = @(Get-Content -LiteralPath $Script:TaskConfigFile -ErrorAction Stop) }
+    catch { $Script:TaskConfigNotes.Add("Couldn't read AutoConfigTool.ini: $($_.Exception.Message)"); return $map }
+    $n = 0
+    foreach ($line in $raw) {
+        $n++
+        $l = ($line -replace '[;#].*$', '').Trim()
+        if (-not $l -or $l -match '^\[.*\]$') { continue }
+        if ($l -notmatch '^([^=]+)=(.*)$') { $Script:TaskConfigNotes.Add("Line ${n}: not 'task_id = state', ignored: $($line.Trim())"); continue }
+        $id = $Matches[1].Trim().ToLower()
+        $lv = $Matches[2].Trim().ToLower()
+        if ($lv -notin $Script:TaskConfigLevels) {
+            $Script:TaskConfigNotes.Add("Line ${n}: '$($Matches[2].Trim())' for $id isn't recommended, optional or disabled, ignored")
+            continue
+        }
+        $map[$id] = $lv
+    }
+    return $map
+}
+
+# Get-TaskList with AutoConfigTool.ini applied: disabled tasks are dropped and
+# each task's optional flag and "(Optional)" name suffix follow its state.
+function Get-ConfiguredTaskList {
+    $all = @(Get-TaskList)
+    try { Write-TaskConfigSample $all } catch { Write-Log "Couldn't write AutoConfigTool.sample.ini: $($_.Exception.Message)" "WARN" }
+    $cfg = Read-TaskConfig
+    $known = @{}
+    foreach ($t in $all) { $known[$t.id] = $true }
+    foreach ($k in $cfg.Keys) {
+        if (-not $known[$k]) { $Script:TaskConfigNotes.Add("Unknown task id '$k' ignored (see AutoConfigTool.sample.ini for the list)") }
+    }
+    $changed = 0; $hidden = 0
+    $result = foreach ($t in $all) {
+        $def = Get-TaskDefaultLevel $t
+        $lv  = if ($cfg.ContainsKey($t.id)) { $cfg[$t.id] } else { $def }
+        if ($lv -ne $def) { $changed++ }
+        if ($lv -eq "disabled") { $hidden++; continue }
+        if ($lv -ne $def) {
+            $opt  = ($lv -eq "optional")
+            $base = $t.name -replace ' \(Optional\)$', ''
+            $t | Add-Member -NotePropertyName optional -NotePropertyValue $opt -Force
+            $t.name = if ($opt) { "$base (Optional)" } else { $base }
+            if (-not $opt) { $t.description = $t.description -replace ' \(off by default\)$', '' }
+        }
+        $t
+    }
+    if (Test-Path -LiteralPath $Script:TaskConfigFile) {
+        $Script:TaskConfigInfo = "Task defaults from AutoConfigTool.ini: $changed changed from built-in ($hidden disabled)."
+        Write-Log $Script:TaskConfigInfo
+    }
+    foreach ($note in $Script:TaskConfigNotes) { Write-Log "AutoConfigTool.ini: $note" "WARN" }
+    return @($result)
+}
+
+# =============================================================================
 # SELF-UPDATE  (from the main branch of the public GitHub repo)
 # =============================================================================
 # Lists every file at the root of the main branch and compares each with the
@@ -4548,7 +4668,7 @@ function Sync-GroupCheckboxFromItems {
 # =============================================================================
 # LOAD DATA
 # =============================================================================
-$Tasks = Get-TaskList
+$Tasks = Get-ConfiguredTaskList   # Get-TaskList with AutoConfigTool.ini applied
 $State = Load-State
 
 # =============================================================================
@@ -5702,6 +5822,14 @@ $Form.Add_Shown({
     if (-not $Script:Is_Win11) {
         $txtOutput.SelectionColor = $clrUnknown
         $txtOutput.AppendText("Windows 10 detected -- Windows 11-only tasks are disabled.`r`n")
+    }
+    if ($Script:TaskConfigInfo) {
+        $txtOutput.SelectionColor = $clrSubtext
+        $txtOutput.AppendText("$($Script:TaskConfigInfo)`r`n")
+    }
+    foreach ($note in $Script:TaskConfigNotes) {
+        $txtOutput.SelectionColor = $clrWarn
+        $txtOutput.AppendText("AutoConfigTool.ini: $note`r`n")
     }
     $txtOutput.AppendText("`r`n")
 
