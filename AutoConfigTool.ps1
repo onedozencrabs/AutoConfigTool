@@ -698,49 +698,113 @@ function Get-WingetPath {
     # where.exe finds it but Test-Path on its output can fail due to trailing
     # whitespace/newlines. We now sanitise every candidate aggressively.
     #
-    # IMPORTANT: a previous version used `return` inside ForEach-Object, which
-    # emits to the function pipeline instead of exiting -- so with multiple user
-    # profiles the function returned an Object[] and `Start-Process -FilePath $wg`
-    # failed with "Cannot convert 'System.Object[]' to 'System.String'". We now
-    # return the first match as a scalar string.
+    # Finding the file is not enough. Those winget.exe files are only aliases
+    # that point into C:\Program Files\WindowsApps, and an alias can outlive the
+    # App Installer version it points to (common in old profiles). Launching it
+    # then fails, for every app, with an error such as "The system cannot find
+    # the path specified". So each candidate must really run before it is used,
+    # and the next one is tried when it doesn't.
+    #
+    # Keep returning ONE string: `return` inside ForEach-Object doesn't exit the
+    # function, and an Object[] breaks Start-Process -FilePath.
+    if ($Script:WingetPath -and (Test-Path -LiteralPath $Script:WingetPath -PathType Leaf)) { return $Script:WingetPath }
+    $Script:WingetPath    = $null
+    $Script:WingetRejects = @()
+    $tried = @{}
 
-    function Test-WingetExe { param($p) return ($p -and (Test-Path ($p.Trim()) -PathType Leaf)) }
-
-    # 1. WMI user - most direct, confirmed working on this machine
-    $wmiUser = (Get-WmiObject Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-    if ($wmiUser) {
-        $uname = ($wmiUser -split "\\")[-1]
-        $c = "C:\Users\$uname\AppData\Local\Microsoft\WindowsApps\winget.exe"
-        if (Test-WingetExe $c) { return $c }
-    }
-
-    # 2. All user profiles
-    foreach ($profile in (Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notin @("Public","Default","Default User","All Users") })) {
-        $c = "$($profile.FullName)\AppData\Local\Microsoft\WindowsApps\winget.exe"
-        if (Test-WingetExe $c) { return $c }
-    }
-
-    # 3. AppX package install location
-    try {
-        $pkg = Get-AppxPackage -Name "Microsoft.DesktopAppInstaller" -ErrorAction SilentlyContinue |
-               Sort-Object Version | Select-Object -Last 1
-        if ($pkg -and $pkg.InstallLocation) {
-            $c = Join-Path $pkg.InstallLocation "winget.exe"
-            if (Test-WingetExe $c) { return $c }
-        }
-    } catch {}
-
-    # 4. where.exe (last resort - output can have CRLF issues)
-    $w = & where.exe winget 2>$null
-    if ($w) {
-        foreach ($line in ($w -split "`r?`n")) {
-            $line = $line.Trim()
-            if ($line -and (Test-WingetExe $line)) { return $line }
+    foreach ($source in @("user","package","profiles","where")) {
+        foreach ($c in @(Get-WingetCandidates $source)) {
+            $c = "$c".Trim()
+            if (-not $c -or $tried.ContainsKey($c)) { continue }
+            $tried[$c] = $true
+            if (-not (Test-Path -LiteralPath $c -PathType Leaf)) { continue }
+            $problem = Get-WingetLaunchProblem $c
+            if (-not $problem) { $Script:WingetPath = $c; return $c }
+            $Script:WingetRejects += "$c ($problem)"
+            Write-Host "Skipping a winget that doesn't run: $c ($problem)"
         }
     }
-
     return $null
+}
+
+$Script:WingetPath         = $null   # the winget.exe that passed the launch check
+$Script:WingetRejects      = @()     # ones that exist but don't run, with the reason
+$Script:WingetRepairFailed = $false  # App Installer was reinstalled and winget still doesn't run
+
+# Places to look for winget.exe, by source, cheapest and most likely first.
+function Get-WingetCandidates {
+    param([string]$Source)
+    $alias = "AppData\Local\Microsoft\WindowsApps\winget.exe"
+    switch ($Source) {
+        "user" {
+            # Signed-in user, then the account this tool is elevated as
+            "$(Get-InteractiveProfilePath)\$alias"
+            "$env:USERPROFILE\$alias"
+        }
+        "package" {
+            # The real winget.exe inside App Installer, newest version first
+            $pkgs = @(try { Get-AppxPackage -AllUsers -Name "Microsoft.DesktopAppInstaller" -ErrorAction Stop } catch {})
+            foreach ($pkg in @($pkgs | Where-Object { $_.InstallLocation } | Sort-Object { [version]$_.Version } -Descending)) {
+                "$($pkg.InstallLocation)\winget.exe"
+            }
+        }
+        "profiles" {
+            foreach ($dir in @(Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -notin @("Public","Default","Default User","All Users") })) {
+                "$($dir.FullName)\$alias"
+            }
+        }
+        "where" { try { & where.exe winget 2>$null } catch {} }
+    }
+}
+
+# Runs "winget --version". Returns $null when it works, otherwise the reason.
+# Doesn't use Start-Process or temp files, so a bad %TEMP% can't fail this.
+function Get-WingetLaunchProblem {
+    param([string]$Path)
+    $p = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName               = $Path
+        $psi.Arguments              = "--version"
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+        $psi.RedirectStandardOutput = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # Slow is not broken: it did start, so let the real command decide.
+        if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch {}; return $null }
+        if ($p.ExitCode -ne 0) { return "exit code $($p.ExitCode)" }
+        return $null
+    } catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        return $ex.Message
+    } finally {
+        if ($p) { $p.Dispose() }
+    }
+}
+
+# winget's output goes to files in %TEMP%, and winget itself needs %TEMP% too.
+# The folder can be missing: cleanup tools remove it, and in Remote Desktop
+# sessions it can be a numbered subfolder (Temp\2) that goes when Temp is emptied,
+# including by our own Delete Temp Files task. Recreate it, or use a folder
+# under ProgramData for this process when that isn't possible.
+function Repair-TempPath {
+    foreach ($dir in @($env:TEMP, (Join-Path $env:ProgramData "AutoConfigTool\Temp"))) {
+        if (-not $dir) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+                Write-Host "Created missing temp folder $dir"
+            }
+            $probe = Join-Path $dir "act_$([System.IO.Path]::GetRandomFileName())"
+            [System.IO.File]::WriteAllText($probe, "")
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            if ($env:TEMP -ne $dir) { Write-Host "Using temp folder $dir"; $env:TEMP = $dir }
+            $env:TMP = $dir
+            return
+        } catch { Write-Host "Temp folder $dir can't be used: $($_.Exception.Message)" }
+    }
 }
 
 function Install-Winget {
@@ -759,7 +823,13 @@ function Install-Winget {
         Write-Host $Line
     }
 
-    Emit "winget not found. Downloading App Installer from GitHub..." ([System.Drawing.Color]::Gold)
+    if ($Script:WingetRejects.Count -gt 0) {
+        Emit "winget is on this PC but doesn't run:" ([System.Drawing.Color]::Gold)
+        foreach ($r in $Script:WingetRejects) { Emit "  $r" ([System.Drawing.Color]::Gold) }
+        Emit "Reinstalling App Installer from GitHub to repair it..." ([System.Drawing.Color]::Gold)
+    } else {
+        Emit "winget not found. Downloading App Installer from GitHub..." ([System.Drawing.Color]::Gold)
+    }
 
     $tempDir = "$env:TEMP\winget_bootstrap"
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
@@ -860,16 +930,22 @@ function Install-Winget {
 
 function Ensure-Winget {
     param([System.Windows.Forms.RichTextBox]$OutputBox)
+    Repair-TempPath
     $wg = Get-WingetPath
     if ($wg) { return $wg }
-    $ok = Install-Winget -OutputBox $OutputBox
-    if (-not $ok) { return $null }
-    Start-Sleep -Seconds 3
-    $wg = Get-WingetPath
-    if ($wg) { return $wg }
+    # Don't download App Installer again for every app when it didn't help
+    if (-not $Script:WingetRepairFailed) {
+        $ok = Install-Winget -OutputBox $OutputBox
+        if (-not $ok) { return $null }
+        Start-Sleep -Seconds 3
+        $wg = Get-WingetPath
+        if ($wg) { return $wg }
+        $Script:WingetRepairFailed = $true
+    }
     if ($OutputBox) {
         $OutputBox.SelectionColor = [System.Drawing.Color]::Salmon
-        $OutputBox.AppendText("ERROR: winget still not found after install. A reboot may be required.`r`n")
+        $OutputBox.AppendText("ERROR: winget still doesn't work after installing App Installer. Restart the PC and run this again.`r`n")
+        foreach ($r in $Script:WingetRejects) { $OutputBox.AppendText("  $r`r`n") }
     }
     return $null
 }
@@ -879,6 +955,7 @@ function Test-WingetPackage {
     try {
         $wg = Get-WingetPath
         if (-not $wg) { return $false }
+        Repair-TempPath
         # Use Start-Process to avoid elevated-context output capture issues
         $outFile = "$env:TEMP\winget_scan_$([System.IO.Path]::GetRandomFileName()).txt"
         $proc = Start-Process -FilePath $wg `
@@ -1255,17 +1332,24 @@ function Invoke-WingetAction {
 
     function Run-Winget {
         param([string[]]$WingetArgs)
+        Repair-TempPath
         $outFile = "$env:TEMP\winget_out_$([System.IO.Path]::GetRandomFileName()).txt"
         $errFile = "$outFile.err"
 
         Emit "Running: winget $($WingetArgs -join ' ')" ([System.Drawing.Color]::FromArgb(130,140,170))
 
-        $proc = Start-Process -FilePath $wg `
-            -ArgumentList $WingetArgs `
-            -Wait -NoNewWindow -PassThru `
-            -RedirectStandardOutput $outFile `
-            -RedirectStandardError  $errFile `
-            -ErrorAction Stop
+        try {
+            $proc = Start-Process -FilePath $wg `
+                -ArgumentList $WingetArgs `
+                -Wait -NoNewWindow -PassThru `
+                -RedirectStandardOutput $outFile `
+                -RedirectStandardError  $errFile `
+                -ErrorAction Stop
+        } catch {
+            # winget never started. Name the paths, or the error is no help.
+            $Script:WingetPath = $null   # look for a working one again next time
+            throw "winget could not be started: $($_.Exception.Message) [winget: $wg] [temp: $env:TEMP]"
+        }
 
         if (Test-Path $outFile) {
             foreach ($line in (Get-Content $outFile)) {
