@@ -18,7 +18,19 @@ if /i not "%~dp0"=="%ACT_DIR%\" (
         exit /b 1
     )
     copy /y "%~dp0AutoConfigTool.bat" "%ACT_DIR%\AutoConfigTool.bat" >nul
+    rem Bring along the task defaults file AutoConfigTool.ini kept next to the .bat
+    if exist "%~dp0AutoConfigTool.ini" copy /y "%~dp0AutoConfigTool.ini" "%ACT_DIR%\AutoConfigTool.ini" >nul
 )
 
+rem With switches (e.g. /Install:All) run without the window, in this console.
+rem AutoConfigTool.ps1 /? lists the switches.
+if "%~1"=="" goto gui
+pushd "%ACT_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ACT_DIR%\AutoConfigTool.ps1" %*
+set "ACT_EXIT=%errorlevel%"
+popd
+exit /b %ACT_EXIT%
+
+:gui
 echo Starting up....
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -Verb RunAs -WorkingDirectory '%ACT_DIR%' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%ACT_DIR%\AutoConfigTool.ps1\"'"
